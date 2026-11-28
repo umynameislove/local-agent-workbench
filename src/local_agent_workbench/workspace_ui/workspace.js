@@ -26,7 +26,7 @@ window.WorkbenchReview = ({request, onChange}) => {
     && status.approval?.state === "pending" && performance.now() < deadline
     && viewed === bundle.bundle_hash;
   const canApply = () => available() && status.job_state === "approved"
-    && status.approval?.decision === "approved" && viewed === bundle.bundle_hash;
+    && status.approval?.decision === "approved" && performance.now() < deadline && viewed === bundle.bundle_hash;
   const element = (tag, value, className = "") => {
     const node = document.createElement(tag); node.textContent = value; node.className = className; return node;
   };
@@ -34,6 +34,7 @@ window.WorkbenchReview = ({request, onChange}) => {
     const held = job && uncertain.get(job.id);
     const approval = status?.approval;
     const pendingExpired = approval?.state === "pending" && performance.now() >= deadline;
+    const applicationExpired = status?.job_state === "approved" && performance.now() >= deadline;
     ui["review-prepare"].hidden = !canPrepare();
     ui["review-prepare"].disabled = loading || !job || busy.has(job.id) || Boolean(held);
     ui["review-request"].hidden = !active() || Boolean(approval);
@@ -51,6 +52,7 @@ window.WorkbenchReview = ({request, onChange}) => {
     else if (job && busy.has(job.id)) message = "Recording one action. Decisions are locked until state is reconciled.";
     else if (status && bundle && !status.review_current) message = "Historical review. A newer review round exists. Prepare its snapshot explicitly.";
     else if (status?.job_state === "completed") message = "The approved patch was applied locally. No commit or push was made.";
+    else if (applicationExpired) message = "The application deadline passed. The target needs a current review.";
     else if (approval?.decision) message = `Recorded decision: ${label(approval.decision)}. Apply locally is a separate action after inspecting this snapshot.`;
     else if (approval?.state === "expired" || pendingExpired) message = "This approval has expired. Reload does not extend it. Operator recovery is required.";
     else if (active() && viewed !== bundle.bundle_hash) message = "View the unified diff for this exact snapshot before preparing or recording a decision.";
@@ -77,7 +79,7 @@ window.WorkbenchReview = ({request, onChange}) => {
     ui["review-hash"].textContent = bundle.bundle_hash;
     ui["review-base"].textContent = evidence.diff.base_commit;
     ui["review-id"].textContent = approval?.approval_id || "Not requested";
-    ui["review-expiry"].textContent = approval ? `${new Date(approval.expires_at).toLocaleString()} · Original decision deadline`
+    ui["review-expiry"].textContent = approval ? `${new Date(approval.expires_at).toLocaleString()} · Approval deadline`
       : "Starts only when you prepare a decision";
     ui["review-decision"].textContent = approval?.decision ? `${label(approval.decision)} · ${new Date(approval.decided_at).toLocaleString()}` : "No recorded decision";
     if (renderedHash === bundle.bundle_hash) { renderControls(); return; }
@@ -251,6 +253,7 @@ window.WorkbenchExecution = ({request, onChange}) => {
     ui["execution-scope"].textContent = data?.agent
       ? `Frozen agent ${data.agent.id} · ${data.agent.runtime} · ${data.agent.model || "Native default"} · Writes: ${data.agent.write_paths.join(", ")}`
       : "This task has no executable agent binding. Create a new task with a project agent to run it.";
+    if (data?.work_order?.deliverable) ui["execution-scope"].textContent += ` · Deliverable: ${data.work_order.deliverable}`;
     ui["execution-start"].hidden = !(data?.job_state === "queued" && job?.worktree_ready && data.agent);
     ui["execution-start"].disabled = blocked || !native?.enabled || Boolean(attempt);
     ui["execution-cancel"].hidden = !attempt || !["admitted", "running"].includes(attempt.phase);
@@ -263,7 +266,7 @@ window.WorkbenchExecution = ({request, onChange}) => {
     let message = "Read task workflow state before starting an action.";
     if (data) message = `Native execution ${native.enabled ? "enabled" : "disabled by local configuration"}. Verification: ${check.status.replaceAll("_", " ")}.`;
     if (attempt) message += ` Attempt ${attempt.attempt_id}: ${attempt.phase}${attempt.outcome ? `, ${attempt.outcome}` : ""}.`;
-    if (check?.command.length) message += ` Trusted check: ${JSON.stringify(check.command)}. Runs locally in the isolated worktree; no command comes from the provider.`;
+    if (check?.command.length) message += ` Check: ${JSON.stringify(check.command)}. Project reads and temporary writes.`;
     if (native?.requires_reconciliation) message = "Native termination needs operator reconciliation. No restart or account switch will be attempted.";
     if (busy.has(job?.id)) message = "Recording one action. Wait for its stored result.";
     ui["execution-message"].textContent = error || held.get(job?.id)?.message || message;
@@ -339,7 +342,9 @@ window.WorkbenchExecution = ({request, onChange}) => {
     "project-list", "project-empty", "task-list", "task-empty", "load-older", "new-task",
     "health", "breadcrumb", "task-title", "task-state", "task-meta", "attention", "notice",
     "welcome", "transcript", "request-text", "stream-status", "activity", "event-empty",
-    "event-limit", "prompt", "runtime", "create-task", "composer-help", "context-title",
+    "event-limit", "prompt", "runtime", "create-task", "composer-help", "context-title", "intent-action",
+    "assignment-options", "assignment-output", "assignment-checks", "assignment-preserve", "assignment-preview", "preview-assignment",
+    "assignment-write", "assignment-stop",
     "policy", "cloud", "requested-runtime", "worktree", "action-title", "action-description",
     "next-action", "header-action", "refresh", "composer", "composer-wrap",
     "control-status", "control-attention", "control-queued", "control-total", "runtime-roster",
@@ -355,6 +360,10 @@ window.WorkbenchExecution = ({request, onChange}) => {
     agents: [], agentsLoading: false, agentEpoch: 0, tab: "activity", version: null,
   };
   const attentionStates = new Set(["waiting_input", "waiting_approval", "review_ready", "blocked", "failed"]);
+  const assignmentFields = {
+    "assignment-output": "output", "assignment-checks": "checks", "assignment-write": "write",
+    "assignment-preserve": "preserve", "assignment-stop": "stop",
+  };
   const tabs = ["activity", "changes", "checks"];
   const selectTab = (name) => {
     state.tab = name;
@@ -408,12 +417,32 @@ window.WorkbenchExecution = ({request, onChange}) => {
     }
   };
   const draft = () => {
-    if (!state.drafts.has(state.project)) state.drafts.set(state.project, {text: "", runtime: "auto", agent: ""});
+    if (!state.drafts.has(state.project)) state.drafts.set(state.project, {
+      text: "", runtime: "auto", agent: "", action: "draft", output: "", checks: "", write: "", preserve: "", stop: "",
+    });
     return state.drafts.get(state.project);
   };
   const tell = (message = "") => {
     ui.notice.textContent = message;
     ui.notice.hidden = !message;
+  };
+  const showAssignment = (order) => {
+    const target = ui["assignment-preview"];
+    target.replaceChildren(); target.hidden = !order;
+    if (!order) return;
+    const entries = [
+      ["Action", label(order.action)], ["Project", order.project_id], ["Base", order.base_commit?.slice(0, 12)],
+      ["Agent", order.agent_id ? `${order.agent_id} · ${order.role}` : "Record only"],
+      ["Data", order.sensitivity], ["Destinations", order.destinations?.map((item) => item.connection_id).join(", ")],
+      ["Write folders", order.write_paths?.join(", ") || "None"], ["Deliverable", order.deliverable],
+      ["Checks", order.criteria?.join("\n")], ["Preserve", order.preserve?.join("\n")],
+      ["Stop when", order.stop_when],
+    ];
+    for (const [key, value] of entries) {
+      if (!value) continue;
+      const term = document.createElement("dt"), detail = document.createElement("dd");
+      term.textContent = key; detail.textContent = value; target.append(term, detail);
+    }
   };
   const backendContact = () => {
     ui.health.textContent = `Last backend response ${new Date().toLocaleTimeString()}${state.version ? ` · v${state.version}` : ""}`;
@@ -450,11 +479,11 @@ window.WorkbenchExecution = ({request, onChange}) => {
   const execution = window.WorkbenchExecution({request, onChange: () => loadDetail()});
   const projectControl = window.WorkbenchProjectControl({request,
     onSelect: (project, job) => project === state.project ? selectTask(job) : selectProject(project, job),
-    onSaved: (project) => { if (project === state.project) loadAgents(); },
+    onSaved: (project) => { if (project === state.project) { showAssignment(); loadAgents(); } },
     onOpen: () => shell.settingsTab("team"),
   });
   const shell = window.WorkbenchShell({request,
-    onChoose: (id) => { ui.agent.value = id; draft().agent = id; renderTask(); },
+    onChoose: (id) => { ui.agent.value = id; draft().agent = id; showAssignment(); renderTask(); },
     onNewTask: () => selectTask(null, true),
   });
   const loadAgents = async () => {
@@ -592,21 +621,28 @@ window.WorkbenchExecution = ({request, onChange}) => {
       button.disabled = state.actions.has(state.selected);
     }
     const editable = state.ready && Boolean(project) && !state.selected && !state.creating;
+    const previewing = ui["intent-action"].value !== "execute";
     ui.composer.dataset.mode = state.selected ? "history" : "draft";
     ui["composer-wrap"].dataset.mode = ui.composer.dataset.mode;
-    ui.prompt.disabled = !editable; ui.runtime.disabled = !editable || Boolean(ui.agent.value);
-    ui.runtime.hidden = Boolean(ui.agent.value);
-    ui.agent.disabled = !editable || state.agentsLoading;
+    ui.prompt.disabled = !editable;
+    ui["intent-action"].disabled = !editable;
+    ui["assignment-options"].hidden = Boolean(state.selected);
+    for (const id of Object.keys(assignmentFields)) ui[id].disabled = !editable;
+    ui.runtime.disabled = !editable || Boolean(ui.agent.value) || previewing;
+    ui.runtime.hidden = Boolean(ui.agent.value) || previewing;
+    ui.agent.disabled = !editable || state.agentsLoading || previewing;
     const unavailableAgent = Boolean(ui.agent.value) && !state.agents.some((a) => a.id === ui.agent.value);
-    ui["create-task"].disabled = !editable || state.agentsLoading || unavailableAgent || !ui.prompt.value.trim();
-    ui["create-task"].textContent = state.creating ? "Creating…" : "Create task";
+    ui["create-task"].disabled = !editable || (!previewing && (state.agentsLoading || unavailableAgent)) || !ui.prompt.value.trim();
+    ui["preview-assignment"].hidden = previewing || Boolean(state.selected);
+    ui["preview-assignment"].disabled = ui["create-task"].disabled;
+    ui["create-task"].textContent = previewing ? "Preview" : state.creating ? "Creating…" : "Create task";
     ui["composer-help"].textContent = state.selected
       ? "This is a recorded task. Follow up chat is not connected yet. Choose New task to create a separate request."
       : state.creating ? "Creating one task. If the connection drops, inspect task history before submitting again."
       : unavailableAgent ? "The selected profile is unavailable. Explicitly choose another profile or Record only before submitting."
       : "Select a configured project agent for native work, or record a request only. Creating a task never starts execution or paid inference.";
     shell.update({project: state.project, selected: ui.agent.value, agents: state.agents,
-      editable: editable && !state.agentsLoading});
+      editable: editable && !state.agentsLoading && !previewing});
   };
   const loadTasks = async (older = false) => {
     if (!state.project || (older && (!state.cursor || state.loadingOlder))) return;
@@ -710,9 +746,11 @@ window.WorkbenchExecution = ({request, onChange}) => {
     selectTab("activity");
     review.select(null);
     execution.select(null);
-    clearActivity(); tell(); setURL();
+    clearActivity(); tell(); showAssignment(); setURL();
     ui.prompt.value = id ? "" : draft().text; ui.runtime.value = draft().runtime;
     ui.agent.value = draft().agent || "";
+    ui["intent-action"].value = draft().action;
+    for (const [id, field] of Object.entries(assignmentFields)) ui[id].value = draft()[field];
     renderTask(); renderTasks();
     if (id) loadDetail(); else if (focus && !state.creating) ui.prompt.focus();
   };
@@ -727,30 +765,53 @@ window.WorkbenchExecution = ({request, onChange}) => {
     selectTask(initialTask === undefined ? state.selections.get(id) || null : initialTask);
     await loadTasks();
   };
-  const createTask = async (event) => {
+  const createTask = async (event, previewOnly = false) => {
     event.preventDefault();
     if (!state.project || state.selected || state.creating || !ui.prompt.value.trim()) return;
-    const project = state.project, text = ui.prompt.value, agent = ui.agent.value;
-    if (state.agentsLoading || (agent && !state.agents.some((a) => a.id === agent))) return;
+    const project = state.project, text = ui.prompt.value, action = ui["intent-action"].value;
+    const agent = action === "execute" ? ui.agent.value : "";
+    if (action === "execute" && (state.agentsLoading || (agent && !state.agents.some((a) => a.id === agent)))) return;
     const runtime = agent ? "auto" : ui.runtime.value;
     const epoch = state.projectEpoch, taskEpoch = state.taskEpoch;
     if (new TextEncoder().encode(text).length > 262144) { tell("Request is too large. Keep it within 256 KiB."); return; }
-    state.creating = true; tell(); renderTask();
+    state.creating = true; tell(); showAssignment(); renderTask();
     try {
-      const job = await request("/api/jobs", {project_id: project, request: text, runtime, ...(agent ? {agent_id: agent} : {})});
+      const lines = (value) => value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      const intent = {action, deliverable: ui["assignment-output"].value.trim() || null,
+        criteria: lines(ui["assignment-checks"].value), preserve: lines(ui["assignment-preserve"].value)};
+      const stop = ui["assignment-stop"].value.trim();
+      const writable = lines(ui["assignment-write"].value);
+      if (stop) intent.stop_when = stop;
+      if (action === "execute" && writable.length) intent.write_paths = writable;
+      const payload = {project_id: project, request: text, runtime, intent, ...(agent ? {agent_id: agent} : {})};
+      if (previewOnly || action !== "execute") {
+        const preview = await request(`/api/projects/${encodeURIComponent(project)}/intent`, payload);
+        if (epoch === state.projectEpoch && taskEpoch === state.taskEpoch) {
+          if (preview.project_id !== project || preview.disposition !== "preview"
+              || preview.work_order?.project_id !== project || preview.work_order.action !== action) throw new Error("Preview is unreadable.");
+          showAssignment(preview.work_order);
+        }
+        return;
+      }
+      const job = await request("/api/jobs", payload);
       if (!job || typeof job.id !== "string" || job.project_id !== project) throw new Error("Submission response is unreadable. Inspect task history before trying again.");
       const submittedDraft = state.drafts.get(project);
       if (submittedDraft && submittedDraft.text === text) {
-        submittedDraft.text = "";
-        if (state.project === project && !state.selected && ui.prompt.value === text) ui.prompt.value = "";
+        submittedDraft.text = ""; submittedDraft.action = "draft";
+        for (const field of Object.values(assignmentFields)) submittedDraft[field] = "";
+        if (state.project === project && !state.selected && ui.prompt.value === text) {
+          ui.prompt.value = "";
+          ui["intent-action"].value = "draft";
+          for (const id of Object.keys(assignmentFields)) ui[id].value = "";
+        }
       }
       if (epoch === state.projectEpoch && taskEpoch === state.taskEpoch) {
         await loadTasks();
         if (epoch === state.projectEpoch && taskEpoch === state.taskEpoch) selectTask(job.id);
       }
     } catch (error) {
-      if (epoch === state.projectEpoch) tell(error.message);
-      if (epoch === state.projectEpoch) await loadTasks();
+      if (epoch === state.projectEpoch && taskEpoch === state.taskEpoch) tell(error.message);
+      if (!previewOnly && action === "execute" && epoch === state.projectEpoch) await loadTasks();
     } finally {
       state.creating = false; renderTask();
     }
@@ -768,11 +829,16 @@ window.WorkbenchExecution = ({request, onChange}) => {
     finally { state.actions.delete(id); if (epoch === state.taskEpoch) renderTask(); }
   };
   const refresh = async () => {
-    tell(); loadControl(); projectControl.refresh(); await loadTasks(); await loadDetail();
+    tell(); showAssignment(); loadControl(); projectControl.refresh(); await loadTasks(); await loadDetail();
   };
-  ui.prompt.addEventListener("input", () => { draft().text = ui.prompt.value; renderTask(); });
-  ui.runtime.addEventListener("change", () => { draft().runtime = ui.runtime.value; });
-  ui.agent.addEventListener("change", () => { draft().agent = ui.agent.value; renderTask(); });
+  ui.prompt.addEventListener("input", () => { draft().text = ui.prompt.value; showAssignment(); renderTask(); });
+  ui["intent-action"].addEventListener("change", () => { draft().action = ui["intent-action"].value; tell(); showAssignment(); renderTask(); });
+  for (const [id, field] of Object.entries(assignmentFields)) {
+    ui[id].addEventListener("input", () => { draft()[field] = ui[id].value; showAssignment(); });
+  }
+  ui.runtime.addEventListener("change", () => { draft().runtime = ui.runtime.value; showAssignment(); });
+  ui.agent.addEventListener("change", () => { draft().agent = ui.agent.value; showAssignment(); renderTask(); });
+  ui["preview-assignment"].addEventListener("click", (event) => createTask(event, true));
   ui.composer.addEventListener("submit", createTask);
   ui.prompt.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.isComposing) {

@@ -217,7 +217,13 @@ class PhoneControl:
             project, agent = action["data"]["project_id"], action["data"]["agent_id"]
             self.project(project)
             job = await self.state.job_submission_service.prepare(
-                {"project_id": project, "agent_id": agent, "request": command}
+                {
+                    "project_id": project,
+                    "agent_id": agent,
+                    "request": command,
+                    "intent": {"action": "execute"},
+                },
+                source="telegram",
             )
             if job.request_snapshot["agent_binding"] != action["data"]["binding"]:
                 raise PhoneError("Agent binding changed. Select it again.")

@@ -19,6 +19,7 @@ from .native_store import (
 )
 from .team_config import AgentSystem, TeamConfigError
 from .team_store import TeamRepository, TeamStoreError, encode
+from .work_order import worker_request
 from .worktree import WorktreeManager, worktree_identity
 
 
@@ -97,6 +98,9 @@ class NativeExecutionService:
         with self.attempts._connection() as connection:
             binding = self.teams.authorize(connection, job)
         self._require_supported(binding)
+        order = job.request_snapshot.get("work_order")
+        if order is not None and not order["write_paths"]:
+            raise NativeConflictError("A native work order requires an approved write scope.")
         path = await self.worktrees.verify_bound(job)
         identity = worktree_identity(path)
         if identity is None:
@@ -143,10 +147,11 @@ class NativeExecutionService:
         if worktree_identity(path) != attempt.worktree_identity:
             raise NativeConflictError("Native worktree identity changed before launch.")
         self.attempts.check(attempt, self.teams)
+        order = job.request_snapshot.get("work_order")
         session = await adapter.start(
             AdapterStart(
                 job.id,
-                job.request,
+                worker_request(job.request, order),
                 path,
                 frozenset(
                     {
@@ -155,7 +160,12 @@ class NativeExecutionService:
                         ProviderCapability.STREAMING,
                     }
                 ),
-                tuple(attempt.authorization["profile"]["allowed_write_paths"]),
+                tuple(
+                    attempt.authorization["profile"]["allowed_write_paths"]
+                    if order is None
+                    else order["write_paths"]
+                ),
+                preserved_paths=() if order is None else tuple(order["preserve"]),
             )
         )
         if session.job_id != job.id or session.runtime is not JobRuntime.CODEX:

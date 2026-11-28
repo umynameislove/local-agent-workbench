@@ -571,6 +571,26 @@ def create_app(
             "state": job.state.value,
         }
 
+    @api.post("/api/projects/{project_id}/intent")
+    async def preview_intent(request: Request, project_id: str, payload: Annotated[object, Body()]):
+        try:
+            return await request.app.state.job_submission_service.preview(project_id, payload)
+        except JobSubmissionValidationError as error:
+            raise HTTPException(422, str(error)) from None
+        except JobSubmissionNotFoundError as error:
+            raise HTTPException(404, str(error)) from None
+        except JobSubmissionConflictError as error:
+            raise HTTPException(409, str(error)) from None
+        except JobSubmissionUnavailableError as error:
+            raise HTTPException(503, str(error)) from None
+
+    @api.get("/api/projects/{project_id}/jobs/{job_id}/work-order")
+    def read_work_order(request: Request, project_id: str, job_id: str) -> dict:
+        _project(request, project_id)
+        job = _project_job(request, project_id, job_id)
+        order = job.request_snapshot.get("work_order")
+        return {"project_id": project_id, "job_id": job_id, "work_order": order}
+
     def team_error(error: Exception) -> HTTPException:
         if isinstance(error, (JobNotFoundError, TeamNotFoundError)):
             return HTTPException(status_code=404, detail="Project team or job does not exist.")
