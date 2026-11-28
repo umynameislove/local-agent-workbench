@@ -3,13 +3,20 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping
 
-from .db import EventRepository, JobRepository
+from .db import EventRepository, JobRepository, ProjectRepository
 from .diff_service import ReadOnlyDiffService
 from .engine import EventCreate, JobState, VerificationOutcome
 from .native_execution import NativeExecutionService
+from .project_policy import (
+    Operation,
+    PolicyError,
+    project_snapshot,
+    require_operation,
+    require_test_command,
+)
 from .team_config import TeamConfigError
-from .team_store import TeamStoreError, encode
-from .verification import VerificationCommand
+from .team_store import TeamNotFoundError, TeamStoreError, encode
+from .verification import VerificationCommand, contains_credentials
 
 
 class WorkflowConflictError(RuntimeError):
@@ -24,7 +31,10 @@ class TaskWorkflow:
 
     def agents(self, project_id: str) -> dict:
         teams = self.app.state.team_repository
-        record = teams.get(project_id)
+        try:
+            record = teams.get(project_id)
+        except TeamNotFoundError:
+            return {"project_id": project_id, "revision": None, "agents": []}
         profiles = []
         for agent_id in record.team.agent_ids:
             try:
@@ -54,6 +64,7 @@ class TaskWorkflow:
                     "job_id": job.id,
                     "snapshot": job.request_snapshot,
                     "command": self.commands.get(job.project_id),
+                    "isolation_policy": "scoped-test-v1",
                 }
             ).encode()
         ).hexdigest()
@@ -73,6 +84,7 @@ class TaskWorkflow:
     def read(self, job_id: str) -> dict:
         job = self._job(job_id)
         binding = job.request_snapshot.get("agent_binding")
+        order = job.request_snapshot.get("work_order")
         profile = (
             None
             if not binding
@@ -81,19 +93,23 @@ class TaskWorkflow:
                 "role": binding["profile"]["role"],
                 "runtime": binding["connection"]["kind"],
                 "model": binding["model"]["model"],
-                "write_paths": binding["profile"]["allowed_write_paths"],
+                "write_paths": binding["profile"]["allowed_write_paths"]
+                if order is None
+                else order["write_paths"],
             }
         )
         started, finished = self._checks(job)
+        argv = self.commands.get(job.project_id, ())
         return {
             "job_id": job.id,
             "project_id": job.project_id,
             "job_state": job.state.value,
             "agent": profile,
+            "work_order": order,
             "execution": self.app.state.native_execution_service.read(job_id),
             "verification": {
                 "authorization_hash": self._key(job),
-                "command": list(self.commands.get(job.project_id, ())),
+                "command": [] if contains_credentials(argv) else list(argv),
                 "status": finished.payload["status"]
                 if finished
                 else "uncertain"
@@ -142,6 +158,11 @@ class TaskWorkflow:
             raise WorkflowConflictError(
                 "No trusted verification command is configured for this project."
             )
+        try:
+            require_test_command(tuple(command))
+            verification = VerificationCommand(tuple(command))
+        except ValueError as error:
+            raise WorkflowConflictError(str(error)) from None
         if self._checks(job)[0] is not None:
             return self.read(job.id)
         attempt = self.app.state.native_attempt_repository.get(job.id)
@@ -185,12 +206,22 @@ class TaskWorkflow:
             current = JobRepository._to_record(JobRepository._select_by_id(connection, job.id))
             if current != job:
                 raise WorkflowConflictError("Task changed before verification.")
+            project = ProjectRepository._to_record(
+                connection.execute(
+                    "SELECT * FROM projects WHERE id = ?", (job.project_id,)
+                ).fetchone()
+            )
+            if project_snapshot(project) != job.request_snapshot.get("project"):
+                raise WorkflowConflictError("Project policy changed before verification.")
+            try:
+                require_operation(project.permission_mode, Operation.TEST)
+                self.app.state.team_repository.authorize(connection, job)
+            except (PolicyError, TeamConfigError, TeamStoreError) as error:
+                raise WorkflowConflictError("Task verification authority has changed.") from error
             EventRepository._append(connection, event, payload, digest, identity)
         status = "failed"
         try:
-            result = await self.app.state.verification_runner.run(
-                job.id, VerificationCommand(tuple(command))
-            )
+            result = await self.app.state.verification_runner.run(job.id, verification)
             after = await self._fingerprint(self._job(job.id))
             if before != after:
                 raise WorkflowConflictError(

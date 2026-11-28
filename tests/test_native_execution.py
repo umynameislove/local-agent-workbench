@@ -44,7 +44,11 @@ async def native_app(tmp_path, executable, *, change=None):
             session_timeout=2,
         )
 
-    api = create_app({"AGENT_WORKBENCH_HOME": str(runtime)}, native_adapter_factory=factory)
+    api = create_app(
+        {"AGENT_WORKBENCH_HOME": str(runtime)},
+        native_adapter_factory=factory,
+        verification_isolation=lambda argv, *_: argv,
+    )
     async with (
         api.router.lifespan_context(api),
         httpx.AsyncClient(

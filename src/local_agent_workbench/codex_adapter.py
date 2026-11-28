@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 import signal
@@ -28,6 +29,7 @@ from .engine import (
     RuntimeEventKind,
     run_process,
 )
+from .scoped_files import ScopedFileError, relative_path
 from .write_boundary import WriteBoundary, WriteBoundaryError
 
 _STREAM_END = object()
@@ -45,6 +47,33 @@ _PASSTHROUGH_ENVIRONMENT = (
     "USER",
     "__CF_USER_TEXT_ENCODING",
 )
+
+
+def scoped_permissions(
+    worktree: Path, writable_roots: tuple[Path, ...], preserved: tuple[Path, ...] = ()
+) -> tuple[str, ...]:
+    access = {
+        ":minimal": "read",
+        ":tmpdir": "deny",
+        ":slash_tmp": "deny",
+        str(worktree): "read",
+    }
+    access.update((str(path), "write") for path in writable_roots)
+    access.update((str(path), "read") for path in preserved)
+    if any(any(symbol in path for symbol in "*?[]{}\\") for path in access):
+        raise AdapterError("Codex requires literal paths for its permission profile.")
+    entries = ", ".join(
+        f"{json.dumps(path, ensure_ascii=False)} = {json.dumps(mode)}"
+        for path, mode in access.items()
+    )
+    return (
+        "-c",
+        'default_permissions="workbench"',
+        "-c",
+        f"permissions.workbench.filesystem={{{entries}}}",
+        "-c",
+        "permissions.workbench.network.enabled=false",
+    )
 
 
 @dataclass
@@ -67,6 +96,7 @@ class _SessionState:
     worktree: Path
     write_boundary: WriteBoundary
     writable_roots: tuple[Path, ...]
+    preserved: tuple[Path, ...]
     session: AdapterSession | None = None
     next_sequence: int = 1
     turn: _Turn | None = None
@@ -179,26 +209,35 @@ class CodexAdapter:
 
     async def check_compatibility(self) -> bool:
         """Check required command options without reading or changing account credentials."""
+        environment = self._environment(self._accounts.slots[0])
         try:
-            result = await run_process(
-                (self._executable, "exec", "--help"),
-                cwd=Path.cwd(),
-                env=self._environment(self._accounts.slots[0]),
-                timeout=self._login_timeout,
+            result, sandbox = await asyncio.gather(
+                *(
+                    run_process(
+                        (self._executable, command, "--help"),
+                        cwd=Path.cwd(),
+                        env=environment,
+                        timeout=self._login_timeout,
+                    )
+                    for command in ("exec", "sandbox")
+                ),
             )
             help_text = result.stdout.decode("utf-8")
         except (ProcessRunnerError, UnicodeError):
             return False
-        return result.returncode == 0 and all(
-            option in help_text
-            for option in (
-                "--json",
-                "--sandbox",
-                "--cd",
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--strict-config",
+        return (
+            result.returncode == sandbox.returncode == 0
+            and all(
+                option in help_text
+                for option in (
+                    "--json",
+                    "--cd",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--strict-config",
+                )
             )
+            and b"--permission-profile" in sandbox.stdout
         )
 
     async def start(self, request: AdapterStart) -> AdapterSession:
@@ -210,6 +249,9 @@ class CodexAdapter:
         try:
             write_boundary = WriteBoundary(request.worktree, request.allowed_write_paths)
             writable_roots = write_boundary.writable_roots()
+            preserved = tuple(
+                write_boundary.root / relative_path(path) for path in request.preserved_paths
+            )
         except (TypeError, ValueError, WriteBoundaryError):
             raise AdapterError("Codex write boundary is unavailable.") from None
         worktree = write_boundary.root
@@ -226,6 +268,7 @@ class CodexAdapter:
                 worktree,
                 write_boundary,
                 writable_roots,
+                preserved,
             )
             self._states[request.job_id] = state
             turn = self._launch(state, self._start_command(state), request.request)
@@ -327,7 +370,8 @@ class CodexAdapter:
             raise AdapterError("Unknown Codex session.")
         return state
 
-    def _start_command(self, state: _SessionState) -> tuple[str, ...]:
+    def _command(self, state: _SessionState) -> list[str]:
+        root = json.dumps(str(state.worktree), ensure_ascii=False)
         command = [
             self._executable,
             "exec",
@@ -337,16 +381,9 @@ class CodexAdapter:
             "--ignore-user-config",
             "--ignore-rules",
             "--strict-config",
-            "--sandbox",
-            "workspace-write",
+            *scoped_permissions(state.worktree, state.writable_roots, state.preserved),
             "--config",
             'approval_policy="never"',
-            "--config",
-            "sandbox_workspace_write.network_access=false",
-            "--config",
-            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-            "--config",
-            "sandbox_workspace_write.exclude_slash_tmp=true",
             "--config",
             "allow_login_shell=false",
             "--config",
@@ -356,62 +393,31 @@ class CodexAdapter:
             "--config",
             "features.hooks=false",
             "--config",
+            "features.plugins=false",
+            "--config",
             "agents.enabled=false",
+            "--config",
+            f'projects={{{root} = {{trust_level = "untrusted"}}}}',
             "--cd",
-            str(state.writable_roots[0]),
+            str(state.worktree),
         ]
-        for root in state.writable_roots[1:]:
-            command.extend(("--add-dir", str(root)))
         if self._model is not None:
             command.extend(("--model", self._model))
-        command.append("-")
-        return tuple(command)
+        return command
+
+    def _start_command(self, state: _SessionState) -> tuple[str, ...]:
+        return (*self._command(state), "-")
 
     def _resume_command(self, state: _SessionState) -> tuple[str, ...]:
         assert state.session is not None
-        command = [
-            self._executable,
-            "exec",
-            "--json",
-            "--color",
-            "never",
-            "--ignore-user-config",
-            "--ignore-rules",
-            "--strict-config",
-            "--sandbox",
-            "workspace-write",
-            "--config",
-            'approval_policy="never"',
-            "--config",
-            "sandbox_workspace_write.network_access=false",
-            "--config",
-            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-            "--config",
-            "sandbox_workspace_write.exclude_slash_tmp=true",
-            "--config",
-            "allow_login_shell=false",
-            "--config",
-            'web_search="disabled"',
-            "--config",
-            "features.apps=false",
-            "--config",
-            "features.hooks=false",
-            "--config",
-            "agents.enabled=false",
-            "--cd",
-            str(state.writable_roots[0]),
-        ]
-        for root in state.writable_roots[1:]:
-            command.extend(("--add-dir", str(root)))
-        if self._model is not None:
-            command.extend(("--model", self._model))
-        command.extend(("resume", state.session.session_id, "-"))
-        return tuple(command)
+        return (*self._command(state), "resume", state.session.session_id, "-")
 
     def _launch(self, state: _SessionState, command: tuple[str, ...], prompt: str) -> _Turn:
         try:
             writable_roots = state.write_boundary.writable_roots()
-        except WriteBoundaryError:
+            if any(path.resolve() != path for path in state.preserved):
+                raise ScopedFileError("Preserved paths must be canonical.")
+        except (OSError, RuntimeError, ScopedFileError):
             raise AdapterError("Codex write boundary is unavailable.") from None
         if writable_roots != state.writable_roots:
             raise AdapterError("Codex write boundary is unavailable.")

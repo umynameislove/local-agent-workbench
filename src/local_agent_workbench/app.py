@@ -108,6 +108,7 @@ from .task_workflow import TaskWorkflow, WorkflowConflictError
 from .team_config import AgentSystem, TeamConfigError
 from .team_store import TeamConflictError, TeamNotFoundError, TeamRepository, TeamStoreError
 from .verification import VerificationError, VerificationRunner
+from .verification_sandbox import isolated_test_command
 from .workspace_control import WorkspaceControl
 from .workspace_ui import asset
 from .worktree import (
@@ -125,6 +126,7 @@ def create_app(
     user_home: Path | None = None,
     job_id_factory: Callable[[], str] | None = None,
     native_adapter_factory: Callable | None = None,
+    verification_isolation: Callable = isolated_test_command,
 ) -> FastAPI:
     runtime: RuntimeHome = resolve_runtime_home(env, cwd=cwd, user_home=user_home)
     runtime_home_configured = bool(
@@ -240,6 +242,7 @@ def create_app(
         app.state.verification_runner = VerificationRunner(
             app.state.job_repository,
             app.state.verification_repository,
+            isolate=verification_isolation,
         )
         app.state.task_workflow = TaskWorkflow(
             app, configuration.verification_commands if configuration else {}
