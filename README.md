@@ -91,9 +91,11 @@ After a crash or uncertain termination, the attempt remains reserved and reports
 
 ### Trusted verification and local application
 
+Use the Workspace action selector and optional assignment fields to separate previews from task creation. The configured team supplies the worker's authority. See [Workbench authority and local boundaries](docs/security.md) for session, work order, file and Planner APIs.
+
 `GET /api/projects/{id}/agents` returns eligible project profile metadata without account or credential references. Select a profile before creating a task; legacy requests do not gain authority afterward. `GET /api/jobs/{id}/workflow` reports frozen profile scope, the owned attempt and configured verification state. Reading or refreshing never starts work.
 
-Version two configuration may define `verification_commands`, mapping a configured project ID to one trusted argument array. For example, `{"verification_commands":{"sample-api":["python3","-B","-m","unittest","discover"]}}` runs that configured check. The browser and provider cannot supply commands. These commands execute on the local Mac in the verified isolated worktree with a filtered environment; they are not a security sandbox. Configure them only for trusted projects and dependencies. Python isolated mode ignores environment bytecode settings, so include `-B` when that check must not create cache files.
+Version two configuration may define `verification_commands`, mapping a configured project ID to one trusted test argument array. For example, `{"verification_commands":{"sample-api":["python3","-B","-m","unittest","discover"]}}` selects that check. The browser and provider cannot supply commands. Workbench runs checks on macOS with worktree reads, temporary writes and a filtered environment. Verification fails if process isolation is unavailable. Use an installed test executable accessible to the Workbench runtime.
 
 The workspace displays the exact configured command before Run trusted check. Its request binds the current command authorization hash, and admission is recorded before execution. Duplicate or uncertain requests do not run that command again. A deliberately corrected configuration can authorize a new check while retaining previous evidence, but any earlier unfinished check blocks another command. Successful evidence is bound to the changed text inventory before and after execution and to the actual review scan. Missing, failed, changed or incomplete evidence cannot authorize a native task's review readiness. A passing command proves only what its checks cover.
 
@@ -234,7 +236,7 @@ The reusable provider conformance suite applies the same capability, health, ide
 
 ## Codex native runtime
 
-`CodexAdapter` implements the shared `StreamingProviderAdapter` contract and executes the official Codex CLI through an existing ChatGPT subscription. The initial request is written through standard input, so private task text is not placed in the process argument list. Each run uses JSON Lines output, the `workspace-write` sandbox, disabled command network access and web search, no escalation prompts, no login shell and a filtered child environment. Provider stderr, native command output, account paths and credential material are never copied into normalized events.
+`CodexAdapter` implements the shared `StreamingProviderAdapter` contract and executes the official Codex CLI through an existing ChatGPT subscription. The initial request is written through standard input. Each run uses JSON Lines output, a named permission profile, disabled command network access and web search, no escalation prompts, no login shell and a filtered child environment. Native execution requires a Codex CLI that supports named permission profiles. The dashboard receives sanitized provider events.
 
 Every `CodexAccountSlot` owns an independent `CODEX_HOME` below private runtime storage. The full slot directory is sensitive because it contains authentication and Codex session history. `CodexAccountPool` checks CLI authentication and selects available slots in deterministic round robin order. A selected slot remains bound to its session for follow up messages. The adapter never changes accounts during an active turn and never retries failed file work on another account, which prevents duplicate mutations. Logical slot names contain no email address or account identity.
 
@@ -244,7 +246,7 @@ Native Codex messages are translated into the shared text, plan, tool, file, usa
 
 `WriteBoundary` anchors every file capable Codex session to one canonical worktree and an immutable tuple of allowed relative directories. Path validation rejects traversal, protected control metadata, existing symlink or hard link aliases, special files, replaced roots and paths outside the allowlist. Each allowed directory must exist before execution. An invalid provider file report ends the turn with sanitized events instead of accepting a partial batch.
 
-The same verified directories become the Codex `workspace-write` roots, while temporary directory writes, command network access, apps, hooks and subagents remain disabled. Application path checks do not treat provider output as proof that an unreported write was safe. Later review and promotion stages must inspect the actual worktree before accepting changes.
+Codex command tools can read the linked worktree and minimal platform resources. The permission profile grants writes in the verified directories and keeps preserved paths read only. The task starts from the worktree root. Apps, plugins, hooks and subagents are disabled for this runtime. The Workbench controller collects the review diff from the linked repository and checks it against the assignment before applying changes.
 
 Account rotation is an availability and separation feature for accounts the operator is authorized to use. It is not a quota bypass mechanism, and operators remain responsible for the applicable service terms.
 
@@ -288,7 +290,7 @@ Backups contain private application data. Store them in a protected local direct
 
 ## Local promotion
 
-After approval, submit `{"bundle_hash":"..."}` to `POST /api/approvals/{id}/promote` from a loopback client. The service rechecks the approved worktree and frozen text diff, verifies that the original project checkout is clean and at the submitted commit, then applies the reviewed patch locally. It records `applying` before any target write and `completed` only after the changed path set and final file contents match the approved worktree. An interrupted or partial application remains `applying` for manual reconciliation and is never retried automatically. Promotion does not stage, commit, push or deploy.
+Before the approval expires, submit `{"bundle_hash":"..."}` to `POST /api/approvals/{id}/promote` from an authenticated loopback client. The service rechecks the current project and assignment, the approved worktree and frozen text diff, then verifies that the original checkout is clean and at the submitted commit. It records `applying` before any target write and `completed` after the changed paths and final file contents match the approved worktree. An interrupted or partial application remains `applying` for manual reconciliation.
 
 ## Rejected worktree retention
 

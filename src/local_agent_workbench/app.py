@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -37,6 +38,8 @@ from .db import (
     JobValidationError,
     MemoryReferenceRepository,
     PlannerRepository,
+    PlannerRepositoryError,
+    PlannerValidationError,
     ProjectNotFoundError,
     ProjectRepository,
     RecoveryService,
@@ -73,12 +76,14 @@ from .phone_control import PhoneControl
 from .phone_notifications import PhoneNotifications
 from .phone_policy import PhonePolicy
 from .phone_store import PhoneError
+from .planner_view import PlannerView, PlannerViewConflict
 from .planning import (
     PlanningConflictError,
     PlanningNotFoundError,
     PlanningUnavailableError,
     ReadOnlyPlanningService,
 )
+from .project_policy import Operation, PolicyError, project_snapshot, require_operation
 from .promotion import (
     PromotionConflictError,
     PromotionInputError,
@@ -100,6 +105,7 @@ from .review_bundle import (
     ReviewBundleStateError,
     ReviewBundleUnavailableError,
 )
+from .scoped_files import ScopedFileError, list_directory, read_file, relative_path
 from .secret_gate import (
     PreReviewSecretGate,
     SecretGateBlockedError,
@@ -181,6 +187,7 @@ def create_app(
             database, retention=configuration.retention if configuration else RetentionConfig()
         )
         app.state.planner_repository = PlannerRepository(database)
+        app.state.planner_view = PlannerView(database)
         app.state.usage_repository = UsageRepository(database)
         app.state.memory_reference_repository = MemoryReferenceRepository(database)
         app.state.verification_repository = VerificationRepository(database)
@@ -591,6 +598,58 @@ def create_app(
         order = job.request_snapshot.get("work_order")
         return {"project_id": project_id, "job_id": job_id, "work_order": order}
 
+    @api.get("/api/projects/{project_id}/planner")
+    def read_planner(request: Request, project_id: str) -> dict:
+        _project(request, project_id)
+        try:
+            return request.app.state.planner_view.read(project_id)
+        except PlannerRepositoryError:
+            raise HTTPException(503, "Planner is unavailable.") from None
+
+    @api.post("/api/projects/{project_id}/planner/items", status_code=201)
+    def add_planner_item(request: Request, project_id: str, payload: Annotated[object, Body()]):
+        _project(request, project_id)
+        try:
+            return request.app.state.planner_view.add(project_id, payload)
+        except PlannerValidationError as error:
+            raise HTTPException(422, str(error)) from None
+        except PlannerViewConflict as error:
+            raise HTTPException(409, str(error)) from None
+        except PlannerRepositoryError:
+            raise HTTPException(503, "Planner is unavailable.") from None
+
+    @api.get("/api/projects/{project_id}/files")
+    async def project_files(
+        request: Request, project_id: str, path: str = ".", job_id: str | None = None
+    ):
+        root = await _file_root(request, project_id, job_id)
+        try:
+            entries, truncated = await asyncio.to_thread(
+                list_directory, root, relative_path(path, allow_root=True), limit=200
+            )
+        except ScopedFileError:
+            raise HTTPException(404, "Directory is unavailable in this scope.") from None
+        return {
+            "project_id": project_id,
+            "job_id": job_id,
+            "entries": entries,
+            "truncated": truncated,
+        }
+
+    @api.get("/api/projects/{project_id}/file")
+    async def project_file(request: Request, project_id: str, path: str, job_id: str | None = None):
+        root = await _file_root(request, project_id, job_id)
+        try:
+            data = await asyncio.to_thread(
+                read_file, root, relative_path(path), maximum_bytes=262_144
+            )
+            content = data.decode("utf-8")
+            if "\x00" in content or SecretScanner.text_findings(content):
+                raise ScopedFileError("File content cannot be previewed.")
+        except (ScopedFileError, UnicodeError):
+            raise HTTPException(404, "File cannot be previewed in this scope.") from None
+        return {"project_id": project_id, "job_id": job_id, "path": path, "text": content}
+
     def team_error(error: Exception) -> HTTPException:
         if isinstance(error, (JobNotFoundError, TeamNotFoundError)):
             return HTTPException(status_code=404, detail="Project team or job does not exist.")
@@ -982,6 +1041,23 @@ def _check_project_scope(request: Request) -> None:
     job = _project_job(request, project_id, job_id)
     if project_id is None:
         _project(request, job.project_id)
+
+
+async def _file_root(request: Request, project_id: str, job_id: str | None) -> Path:
+    project = _project(request, project_id)
+    try:
+        require_operation(project.permission_mode, Operation.READ)
+    except PolicyError:
+        raise HTTPException(403, "Project policy prohibits file access.") from None
+    if job_id is None:
+        return Path(project.root)
+    job = _project_job(request, project_id, job_id)
+    if project_snapshot(project) != job.request_snapshot.get("project"):
+        raise HTTPException(409, "Task project policy has changed.")
+    try:
+        return await request.app.state.worktree_manager.verify_bound(job)
+    except (WorktreeConflictError, WorktreeUnavailableError):
+        raise HTTPException(409, "Task worktree is unavailable.") from None
 
 
 app = create_app()
