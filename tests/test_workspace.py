@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 import pytest
 from test_retention import CLEANUP_URL, JOB_ID, due, scenario
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.app import create_app
 from local_agent_workbench.db import JobRepository, JobValidationError, ProjectRepository
@@ -54,7 +55,7 @@ async def workspace(tmp_path: Path, *, configured: bool = True):
     api = create_app({"AGENT_WORKBENCH_HOME": str(runtime)})
     async with (
         api.router.lifespan_context(api),
-        httpx.AsyncClient(
+        WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client,
     ):
@@ -167,7 +168,7 @@ async def test_local_boundary_accepts_local_tools_and_rejects_remote_clients(
             assert response.status_code == 200
         same = await client.get("/api/health", headers={"Origin": "http://localhost"})
         assert same.status_code == 200
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api, client=("192.0.2.8", 1234)),
             base_url="http://localhost",
         ) as remote:

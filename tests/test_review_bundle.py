@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.app import create_app
 from local_agent_workbench.db import (
@@ -351,7 +352,7 @@ async def test_api_returns_frozen_bundle_without_caching_or_private_paths(tmp_pa
         api.state.job_repository.create(job(worktree, base))
         (worktree / "example.txt").write_text("safe change\n", encoding="utf-8")
         transport = httpx.ASGITransport(app=api)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async with WorkbenchClient(transport=transport, base_url="http://localhost") as client:
             missing = await client.get("/api/jobs/job-001/review-bundle")
             not_ready = await client.post("/api/jobs/job-001/review-bundle")
             await client.post("/api/jobs/job-001/review-readiness")

@@ -7,6 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 from test_approval_service import decide, prepare, request, review
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.app import create_app
 from local_agent_workbench.approval_service import ApprovalService
@@ -67,7 +68,7 @@ async def test_rejection_freezes_policy_atomically_and_retry_does_not_reset_it(
     async with api.router.lifespan_context(api):
         root = prepare(api, tmp_path)
         workflow = fixed_workflow(api, now, 3)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             digest = (await review(client))["bundle_hash"]
@@ -109,7 +110,7 @@ async def test_retention_event_failure_rolls_back_entire_rejection(tmp_path: Pat
     async with api.router.lifespan_context(api):
         root = prepare(api, tmp_path)
         fixed_workflow(api, now)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             digest = (await review(client))["bundle_hash"]
@@ -139,7 +140,7 @@ async def test_other_decisions_do_not_create_retention_policy(
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         root = prepare(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             digest = (await review(client))["bundle_hash"]

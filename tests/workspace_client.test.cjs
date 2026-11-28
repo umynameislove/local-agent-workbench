@@ -213,7 +213,7 @@ test("a late task detail cannot overwrite the selected task", async () => {
   await h.clickTask("A"); await h.clickTask("B");
   delayed.resolve(h.response(job("A"))); await flush();
   assert.equal(h.node("request-text").textContent, "Request B");
-  assert.equal(h.streams.at(-1).url, "/api/jobs/B/events");
+  assert.equal(h.streams.at(-1).url, "/api/jobs/B/events?project_id=alpha");
 });
 
 test("a late project list cannot replace a newer project or erase its draft", async () => {

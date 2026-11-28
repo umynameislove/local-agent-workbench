@@ -8,7 +8,7 @@ import time
 from dataclasses import asdict
 from datetime import datetime
 
-from .db import ProjectRepository
+from .db import JobRepository, ProjectRepository
 from .engine import JobCreate, JobRuntime, JobState, WorkbenchConfig
 from .phone_store import PhoneError, PhoneStore
 from .remote_commands import RemoteJournal
@@ -66,13 +66,30 @@ class PhoneControl:
                 matches.extend(
                     row["id"]
                     for row in connection.execute(
-                        "SELECT id FROM jobs WHERE project_id=?", (project,)
+                        f"SELECT id FROM jobs WHERE project_id=? AND {JobRepository.REMOTE_SCOPE}",
+                        (project,),
                     )
                     if self.task_alias(row["id"]) == short
                 )
         if len(matches) != 1:
             raise PhoneError("Task is unavailable. Open Tasks again.")
         return self.state.job_repository.get(matches[0])
+
+    @staticmethod
+    def task_in_scope(connection, job_id, project_id):
+        return (
+            connection.execute(
+                f"SELECT 1 FROM jobs WHERE id=? AND project_id=? AND {JobRepository.REMOTE_SCOPE}",
+                (job_id, project_id),
+            ).fetchone()
+            is not None
+        )
+
+    def require_task(self, job_id, project_id):
+        with self.store._connection() as connection:
+            self.project(project_id, connection)
+            if not self.task_in_scope(connection, job_id, project_id):
+                raise PhoneError("Task is outside the phone scope.")
 
     def configuration(self, bot_id):
         self.require(bot_id)
@@ -145,7 +162,7 @@ class PhoneControl:
                                 ]
                             ]
                         }
-                subject = action[1] if action and action[0] == "decision" else None
+                subject = action[1] if action and action[0] in {"decision", "cancel"} else None
                 self.store.queue(
                     connection,
                     f"update:{update['update_id']}",
@@ -269,7 +286,8 @@ class PhoneControl:
             ]
             with self.store._connection() as connection:
                 jobs = connection.execute(
-                    "SELECT * FROM jobs WHERE project_id=? "
+                    "SELECT id,state FROM jobs WHERE project_id=? "
+                    f"AND {JobRepository.REMOTE_SCOPE} "
                     "ORDER BY created_at DESC,id DESC LIMIT 8",
                     (project,),
                 ).fetchall()
@@ -342,6 +360,7 @@ class PhoneControl:
         raise PhoneError("Command is unsupported.")
 
     def review(self, job, status, now):
+        self.require_task(job.id, job.project_id)
         if not self.policy.review_content:
             return (
                 [
@@ -420,6 +439,8 @@ class PhoneControl:
         action = self.store.begin(token, choice, message["message_id"], int(self.clock()))
         data = action["data"]
         self.project(data["project_id"])
+        if "job_id" in data:
+            self.require_task(data["job_id"], data["project_id"])
         actor = f"telegram:{self.policy.owner_id}"
         if action["phase"] == "done":
             outcome = action["outcome"]
@@ -476,6 +497,7 @@ class PhoneControl:
                     [packet(outcome)],
                     int(self.clock()) + 120,
                     project=data["project_id"],
+                    subject={"job_id": data["job_id"]} if "job_id" in data else None,
                 )
                 self.store.complete_receipt(
                     connection, str(self.policy.bot_id), update["update_id"]

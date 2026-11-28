@@ -8,7 +8,11 @@ from test_phone_control import BOT, OWNER, action_data, phone_app
 from test_team_config import team_configuration
 
 from local_agent_workbench.db import DatabaseError
-from local_agent_workbench.engine import ConfigurationError, WorkbenchConfig
+from local_agent_workbench.engine import (
+    ConfigurationError,
+    WorkbenchConfig,
+)
+from local_agent_workbench.local_access import gateway_headers
 from local_agent_workbench.phone_policy import PhonePolicy
 
 
@@ -63,10 +67,15 @@ def test_phone_configuration_requires_explicit_safe_project_scope(version, proje
 @pytest.mark.anyio
 @pytest.mark.parametrize("owner", [None, True, "123456", OWNER + 1])
 async def test_bridge_rejects_missing_or_coerced_owner_identity(tmp_path, owner):
-    async with phone_app(tmp_path) as (_, client):
+    async with phone_app(tmp_path) as (h, client):
+        headers = gateway_headers(h.api.state.runtime.root)
         identity = {"bot_id": BOT, "owner_id": owner}
-        assert (await client.post("/api/phone/connect", json=identity)).status_code == 403
-        assert (await client.post("/api/phone/next", json=identity)).status_code == 409
+        assert (
+            await client.post("/api/phone/connect", json=identity, headers=headers)
+        ).status_code == 403
+        assert (
+            await client.post("/api/phone/next", json=identity, headers=headers)
+        ).status_code == 409
 
 
 @pytest.mark.anyio

@@ -9,6 +9,7 @@ import httpx
 import pytest
 from fastapi.responses import StreamingResponse
 from starlette.requests import Request
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.app import create_app
 from local_agent_workbench.db import (
@@ -208,7 +209,7 @@ async def test_endpoint_rejects_unknown_jobs_and_invalid_cursors(tmp_path: Path)
         api.state.job_repository.create(job("job-002"))
         other = api.state.event_repository.append(event("job-002", 1))
         transport = httpx.ASGITransport(app=api)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async with WorkbenchClient(transport=transport, base_url="http://localhost") as client:
             unknown = await client.get("/api/jobs/missing/events")
             malformed = await client.get(
                 "/api/jobs/job-001/events",

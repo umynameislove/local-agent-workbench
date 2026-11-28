@@ -10,6 +10,7 @@ import pytest
 from test_approval_service import request, review
 from test_phone_control import BOT, PhoneHarness, action_data
 from test_secret_gate import initialize_repository, job, project
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.app import create_app
 from local_agent_workbench.engine import JobState, WorkbenchConfig
@@ -43,7 +44,7 @@ async def review_phone(tmp_path, original="original\n", content="safe change\n",
         )
         h = PhoneHarness(api)
         api.state.approval_service._clock = lambda: datetime.fromtimestamp(h.now[0], UTC)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             yield h, client, root

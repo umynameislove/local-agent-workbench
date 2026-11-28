@@ -421,9 +421,13 @@ window.WorkbenchExecution = ({request, onChange}) => {
   const request = async (path, payload) => {
     let response;
     try {
+      const headers = payload === undefined ? {} : {"Content-Type": "application/json", "X-Workbench-Action": "1"};
+      if (state.project && (path === "/api/jobs" || path.startsWith("/api/jobs/") || path.startsWith("/api/approvals/"))) {
+        headers["X-Workbench-Project"] = encodeURIComponent(state.project);
+      }
       response = await fetch(path, {
         method: payload === undefined ? "GET" : "POST", cache: "no-store", credentials: "same-origin",
-        headers: payload === undefined ? {} : {"Content-Type": "application/json"},
+        headers,
         body: payload === undefined ? undefined : JSON.stringify(payload),
       });
     } catch {
@@ -670,7 +674,8 @@ window.WorkbenchExecution = ({request, onChange}) => {
     stopStream();
     const id = state.selected, epoch = state.taskEpoch;
     const current = () => id === state.selected && epoch === state.taskEpoch && source === state.stream;
-    const source = new EventSource(`/api/jobs/${encodeURIComponent(id)}/events`);
+    const scope = new URLSearchParams({project_id: state.project});
+    const source = new EventSource(`/api/jobs/${encodeURIComponent(id)}/events?${scope}`);
     state.stream = source; ui["stream-status"].textContent = "Connecting to event ledger…";
     source.onopen = () => { if (current()) ui["stream-status"].textContent = "Live local ledger"; };
     source.onerror = () => {

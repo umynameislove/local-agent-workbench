@@ -10,6 +10,7 @@ from test_codex_adapter import calls
 from test_codex_adapter import fake_codex as fake_codex
 from test_job_submission import initialize_repository
 from test_team_config import team_configuration
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.app import create_app
 from local_agent_workbench.codex_accounts import CodexAccountPool, codex_account_slots
@@ -51,7 +52,7 @@ async def native_app(tmp_path, executable, *, change=None):
     )
     async with (
         api.router.lifespan_context(api),
-        httpx.AsyncClient(
+        WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client,
     ):
