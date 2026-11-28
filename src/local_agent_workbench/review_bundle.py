@@ -188,7 +188,7 @@ class ReviewBundleService:
 
     @staticmethod
     def _safe_text(value: str) -> str:
-        if SecretScanner._matches(value):
+        if SecretScanner.text_findings(value):
             return REDACTED
         return redact_text(value)
 

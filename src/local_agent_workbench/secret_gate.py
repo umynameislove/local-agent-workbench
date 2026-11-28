@@ -24,56 +24,9 @@ from .db import (
 from .diff_service import DiffServiceError, ReadOnlyDiffService
 from .diff_types import DiffContentKind, DiffStatus, UnifiedDiff, valid_object_id
 from .engine import EventCreate, JobState, JobUpdate
+from .secret_material import findings as secret_findings
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-_PATTERNS = (
-    ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
-    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
-    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,255}\b")),
-    ("openai_key", re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b")),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
-    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b")),
-    ("stripe_live_key", re.compile(r"\b[rs]k_live_[A-Za-z0-9]{16,}\b")),
-    (
-        "jwt",
-        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-    ),
-    ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}")),
-    (
-        "credential_url",
-        re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"),
-    ),
-)
-_ASSIGNMENT = re.compile(
-    r"(?i)\b(?:api[_-]?key|secret|token|password|passwd|client[_-]?secret|authorization)"
-    r"\s*[:=]\s*[\"']?([A-Za-z0-9_./+=:@-]{8,})"
-)
-_PLACEHOLDERS = frozenset(
-    {
-        "changeme",
-        "dummy",
-        "example",
-        "example-secret",
-        "fake-secret",
-        "not-a-secret",
-        "placeholder",
-        "redacted",
-        "replace-me",
-        "sample",
-        "test-secret",
-        "test-only",
-    }
-)
-_REFERENCE_PREFIXES = (
-    "config.",
-    "env.",
-    "getpass.",
-    "headers.",
-    "os.environ",
-    "os.getenv",
-    "request.",
-    "settings.",
-)
 
 
 class SecretGateError(RuntimeError):
@@ -168,10 +121,10 @@ class SecretScanner:
 
     _maximum_findings = 100
 
-    @classmethod
-    def text_findings(cls, content: str) -> tuple[str, ...]:
+    @staticmethod
+    def text_findings(content: str) -> tuple[str, ...]:
         """Inspect all outgoing text, including removed lines and diff context."""
-        return cls._matches(content)
+        return secret_findings(content)
 
     def scan(self, review: UnifiedDiff) -> SecretScanResult:
         if not isinstance(review, UnifiedDiff):
@@ -189,7 +142,7 @@ class SecretScanner:
             scanned_files += 1
             for line_number, content in self._added_lines(entry.patch):
                 scanned_lines += 1
-                for rule_id in self._matches(content):
+                for rule_id in secret_findings(content):
                     if len(findings) < self._maximum_findings:
                         findings.append(SecretFinding(rule_id, entry.path, line_number))
         if review.truncated and not incomplete:
@@ -222,24 +175,6 @@ class SecretScanner:
             else:
                 line_number = None
         return tuple(additions)
-
-    @classmethod
-    def _matches(cls, content: str) -> tuple[str, ...]:
-        matches = [rule_id for rule_id, pattern in _PATTERNS if pattern.search(content)]
-        for assignment in _ASSIGNMENT.finditer(content):
-            if not cls._is_placeholder(assignment.group(1)):
-                matches.append("credential_assignment")
-        return tuple(dict.fromkeys(matches))
-
-    @staticmethod
-    def _is_placeholder(value: str) -> bool:
-        normalized = value.strip("<>[]{}()\"'").casefold()
-        return (
-            normalized in _PLACEHOLDERS
-            or any(marker in normalized for marker in ("example", "placeholder", "redacted"))
-            or normalized.startswith(_REFERENCE_PREFIXES)
-            or len(set(normalized)) <= 2
-        )
 
     @staticmethod
     def _digest(review: UnifiedDiff) -> str:

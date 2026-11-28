@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from .db import DatabaseError, EventRepository, JobRecord, JobRepository, _Repository
 from .engine import EventCreate, JobRuntime, JobState, JobUpdate, validate_job_transition
+from .logging_setup import redact
 from .team_store import TeamConflictError, TeamRepository, encode
 
 
@@ -182,7 +183,7 @@ class NativeAttemptRepository(_Repository):
             raise NativeConflictError("Native event belongs to another attempt.")
         with self._write_connection() as connection:
             self._owned(connection, attempt)
-            payload = dict(event.payload)
+            payload = redact(event.payload)
             payload.update(attempt_id=attempt.id, runtime=event.runtime.value)
             self._event(
                 connection,

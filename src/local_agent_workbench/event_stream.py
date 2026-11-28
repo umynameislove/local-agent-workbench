@@ -12,6 +12,7 @@ from .db import (
     EventRepositoryError,
     JobRepository,
 )
+from .logging_setup import redact
 
 
 class EventStreamCursorError(ValueError):
@@ -125,7 +126,7 @@ class EventStreamService:
                 "event_type": record.event_type,
                 "id": record.id,
                 "job_id": record.job_id,
-                "payload": record.payload,
+                "payload": redact(record.payload),
                 "sequence": record.sequence,
             },
             allow_nan=False,

@@ -10,6 +10,8 @@ from collections.abc import Mapping, Set
 from datetime import UTC, datetime
 from typing import Any
 
+from .secret_material import redact_patterns
+
 LOGGER_NAME = "local_agent_workbench"
 REDACTED = "[REDACTED]"
 REDACTED_PATH = "[REDACTED_PATH]"
@@ -32,6 +34,8 @@ DEFAULT_SENSITIVE_FIELDS = frozenset(
         "secret",
         "task_payload",
         "token",
+        "gateway_session",
+        "x_workbench_gateway",
     }
 )
 
@@ -81,7 +85,7 @@ def redact_text(value: str) -> str:
     def replace_assignment(match: re.Match[str]) -> str:
         return f"{match.group('field')}{match.group('separator')}{REDACTED}"
 
-    redacted = _ASSIGNMENT_PATTERN.sub(replace_assignment, redacted)
+    redacted = redact_patterns(_ASSIGNMENT_PATTERN.sub(replace_assignment, redacted), REDACTED)
     for pattern in _PERSONAL_PATH_PATTERNS:
         redacted = pattern.sub(REDACTED_PATH, redacted)
     return redacted
