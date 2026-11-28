@@ -180,12 +180,26 @@ async def test_full_review_must_be_delivered_before_any_decision(tmp_path):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("location", ["deleted", "context"])
-async def test_secrets_in_old_diff_content_block_the_entire_phone_review(tmp_path, location):
+async def test_secrets_in_old_diff_content_block_the_entire_phone_review(
+    tmp_path, location, monkeypatch
+):
     secret = "sk-" + "synthetic" * 5
     original = secret + "\noriginal\n"
     content = "removed unsafe credential\n" if location == "deleted" else secret + "\nchanged\n"
     async with review_phone(tmp_path, original=original, content=content) as (h, client, _):
-        bundle = await review(client)
+        response = await client.post("/api/jobs/job-001/review-bundle")
+        if response.status_code == 409 and "credential material" not in response.text:
+            assert (await client.post("/api/jobs/job-001/review-readiness")).status_code == 200
+            response = await client.post("/api/jobs/job-001/review-bundle")
+        assert response.status_code == 409 and "credential material" in response.text
+        assert (
+            secret not in response.text
+            and secret.encode() not in h.api.state.database.path.read_bytes()
+        )
+        with monkeypatch.context() as old:
+            service = h.api.state.review_bundle_service
+            old.setattr(service, "_require_safe_bundle", lambda _: None)
+            bundle = await review(client)
         pending = await request(client, bundle["bundle_hash"])
         assert pending.status_code == 200
         job = h.api.state.job_repository.get("job-001")

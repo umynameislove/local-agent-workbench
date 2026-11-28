@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .approval_service import ApprovalService, ApprovalStateError, ApprovalUnavailableError
@@ -35,9 +36,9 @@ from .engine import (
     EventCreate,
     JobState,
     JobUpdate,
-    PermissionMode,
     ProcessRunnerError,
 )
+from .project_policy import Operation, PolicyError, project_snapshot, require_operation
 from .promotion_target import (
     TargetConflictError,
     TargetUnavailableError,
@@ -47,6 +48,8 @@ from .promotion_target import (
     require_clean_target,
     target_lock,
 )
+from .team_store import TeamRepository, TeamStoreError
+from .work_order import require_change_scope
 from .worktree import WorktreeConflictError, WorktreeManager, WorktreeUnavailableError
 from .write_boundary import WriteBoundary, WriteBoundaryError
 
@@ -89,6 +92,7 @@ class PromotionService:
         worktrees: WorktreeManager,
         live_review: ApprovalService,
         locks_root: Path,
+        teams: TeamRepository,
     ) -> None:
         self._projects = projects
         self._jobs = jobs
@@ -99,6 +103,7 @@ class PromotionService:
         self._worktrees = worktrees
         self._live_review = live_review
         self._locks_root = locks_root
+        self._teams = teams
         self._locks: dict[str, asyncio.Lock] = {}
         self._project_locks: dict[Path, asyncio.Lock] = {}
 
@@ -157,6 +162,7 @@ class PromotionService:
             raise PromotionConflictError("Approval does not bind the current review bundle.")
         if job.state is not JobState.APPROVED:
             raise PromotionConflictError("Job is not awaiting local promotion.")
+        self._authorize(job, approval)
 
         root, base = self._target(job)
         lock = self._project_locks.setdefault(root, asyncio.Lock())
@@ -189,6 +195,7 @@ class PromotionService:
 
         patch, paths = self._frozen_patch(bundle.payload, base)
         try:
+            require_change_scope(job.request_snapshot, paths)
             boundary = WriteBoundary(root)
             for path in paths:
                 boundary.authorize(path)
@@ -216,6 +223,7 @@ class PromotionService:
         if checked.returncode != 0:
             raise PromotionConflictError("Approved patch cannot be applied to the target.")
         await require_clean_target(root, base)
+        self._authorize(job, approval)
 
         payload = {
             "approval_id": approval.id,
@@ -240,6 +248,7 @@ class PromotionService:
 
         try:
             await require_clean_target(root, base)
+            self._authorize(job, approval)
             applied = await apply_patch(root, patch, check=False)
             if applied.returncode != 0:
                 raise PromotionReconciliationError("Promotion may be partial. Reconcile manually.")
@@ -256,6 +265,7 @@ class PromotionService:
             TargetConflictError,
             TargetUnavailableError,
             AtomicTransitionError,
+            PromotionConflictError,
             ValueError,
         ) as error:
             raise PromotionReconciliationError(
@@ -283,6 +293,19 @@ class PromotionService:
             raise PromotionInputError("Review bundle hash is invalid.")
         return value
 
+    def _authorize(self, job: JobRecord, approval: ApprovalRecord) -> None:
+        if approval.expires_at <= datetime.now(UTC):
+            raise PromotionConflictError("Approval expired before application.")
+        self._target(job)
+        if job.request_snapshot.get("agent_binding") is not None:
+            try:
+                with self._teams._connection() as connection:
+                    self._teams.authorize(connection, job)
+            except (TeamStoreError, ValueError):
+                raise PromotionConflictError(
+                    "Assigned agent authority changed after review."
+                ) from None
+
     def _target(self, job: JobRecord) -> tuple[Path, str]:
         snapshot = job.request_snapshot.get("project")
         base = job.request_snapshot.get("repo_head")
@@ -298,14 +321,11 @@ class PromotionService:
             raise PromotionConflictError("Target project is no longer registered.") from error
         except ProjectRepositoryError as error:
             raise PromotionUnavailableError("Target project is unavailable.") from error
-        expected = {
-            "id": project.id,
-            "root": project.root,
-            "permission_mode": project.permission_mode.value,
-            "sensitivity": project.sensitivity.value,
-            "cloud_allowed": project.cloud_allowed,
-        }
-        if snapshot != expected or project.permission_mode is not PermissionMode.SANDBOXED_WRITE:
+        try:
+            require_operation(project.permission_mode, Operation.APPLY)
+        except PolicyError as error:
+            raise PromotionConflictError(str(error)) from None
+        if snapshot != project_snapshot(project):
             raise PromotionConflictError("Target project policy changed after submission.")
         return Path(project.root), base.lower()
 

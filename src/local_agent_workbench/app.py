@@ -228,6 +228,7 @@ def create_app(
             app.state.worktree_manager,
             app.state.approval_service,
             runtime.cache,
+            teams=app.state.team_repository,
         )
         app.state.retention_service = RetentionService(
             app.state.job_repository,
@@ -728,6 +729,8 @@ def create_app(
             return service.read(job_id)
         except ReviewBundleMissingError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
+        except ReviewBundleStateError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except ReviewBundleUnavailableError as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
 
