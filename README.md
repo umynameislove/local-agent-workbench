@@ -79,15 +79,11 @@ In version two, `agent_system` contains `connections`, `models`, `agents`, `team
 
 `GET /api/projects/{id}/team` reads the current roster and revision. `PUT` takes exactly `revision` and `team`; revision zero creates a previously absent team, and a stale revision returns conflict. Initial configuration seeds a missing team only once, so local API edits survive restart. Disabling a team or removing its active agent records cancellation for its owned native attempt. Snapshots do not expand after an edit, and revocation still prevents further execution. The workspace edits membership and enablement; automatic Lead delegation remains unavailable.
 
-The native supervisor currently supports a Codex implementer with the `native_workspace` tool and explicit relative directory write scopes. It rejects API models, arbitrary native tool subsets, document scoping and step/token limits it cannot enforce. Model metadata is an operator configuration assertion, not a model quality or quota measurement.
+The supervisor supports Codex and Claude Code CLI sessions and a single Ollama inference lane. See [runtime setup and routing](docs/runtime.md) for provider prerequisites, approved alternatives and the local model configuration.
 
-After explicit agent submission, planning and worktree preparation, `GET /api/jobs/{id}/execution` returns the current authorization hash and any recorded attempt. `POST` to the same route takes exactly `authorization_hash`; a matching request starts only when local configuration explicitly enables native execution. No task starts automatically at submission or application startup. The adapter verifies required CLI options and accepts only recognized ChatGPT login mode. API key mode and unknown authentication output fail closed. This is an authentication method check, not proof of plan entitlement, remaining quota or a successful live provider run. The selected account directory must be exclusively managed by the operator; an external account change cannot be fenced by the local database.
+`GET /api/jobs/{id}/execution` returns the authorization hash, worktree requirement and attempt state. `POST` to the same route takes exactly `authorization_hash`. The enabled supervisor admits a CLI lane or adds a local request to the durable queue. Task creation and preview perform no inference. Startup restores previously authorized waiting tasks in FIFO order.
 
-Admission persists an attempt, fixed account slot, worktree identity and authority before spawning. Concurrent or duplicate starts observe that attempt rather than launching again. Native events enter the durable SSE ledger. A coherent successful native turn moves the task to verification, never directly to approval or promotion. Reported completion followed by a failed process exit is failure, not success.
-
-`POST /api/jobs/{id}/execution/cancel` takes exactly `attempt_id`. Cancellation intent is recorded before process termination. The supervisor also monitors team revocation and a configured execution timeout. It confirms local process group termination before releasing the writer lane and retains partial work for review. It cannot promise remote inference cancellation, rollback or containment of processes that escape the owned group.
-
-After a crash or uncertain termination, the attempt remains reserved and reports reconciliation required. Restart does not replay it, rotate accounts, trust a saved PID or automatically free the writer lane. Automatic recovery and additional attempts are intentionally unavailable pending explicit reconciliation. The workspace now exposes explicit agent selection, start and cancellation through these same local APIs. Account setup and activation remain separate operator actions. Follow up editing is not available.
+Admission pins authority, provider, session scope and any worktree before dispatch. The durable ledger records routing, events and confirmed outcomes. Successful write turns enter verification. Read only inference can complete directly. Cancellation takes the owned `attempt_id` at `POST /api/jobs/{id}/execution/cancel`. An in flight attempt whose outcome is uncertain keeps its lane for reconciliation. The same session can continue through the adapter after a confirmed turn. The Workspace keeps each new request as its own task.
 
 ### Trusted verification and local application
 
@@ -107,7 +103,7 @@ Scan changes for review records readiness separately from verification. The exis
 
 ## Status
 
-Foundation implementation is in progress. The first usable vertical slice remains one project, one native provider, one worktree, one diff and one approval. Internal planning, mockups, benchmarks and progress tracking are intentionally maintained outside this public repository.
+The local workbench supports project scoped assignments and approved patch application. Internal plans and host specific benchmarks live outside this public repository.
 
 Current foundation includes the runtime home boundary, initial local directories, versioned public config, strict consultant response validation, `/api/health`, `/api/bootstrap` and durable job submission through `POST /api/jobs`. The durable state layer now includes embedded sequential SQLite migrations plus project, job, append only event, approval, planner, observed usage and immutable `projmem` reference persistence with explicit identity, policy, runtime, request snapshot, payload integrity, scoped idempotency, expiry, an enforced job lifecycle, atomic job state and event recording, atomic planner promotion, truthful nullable quota state and restart recovery classification. SQLite stores only memory identifiers and operational provenance; semantic memory content remains owned by `projmem`.
 
@@ -127,7 +123,7 @@ The workspace keeps project navigation, the focused conversation and agent opera
 
 Projects group their loaded task history and offer search and an attention filter. Activity, Changes and Checks share one selected task. Changes retains the frozen review; Checks labels evidence in that snapshot separately from the current verification workflow. Switching views never starts an execution.
 
-`GET /api/projects/{id}/activity` returns bounded project attention and actual recorded native attempts, including the frozen profile identity, cancellation request and reconciliation state. Totals cover stored records even when a list is truncated. The timestamp describes the last job event, not a provider heartbeat. Configured team members appear separately. The current supervisor has one native execution lane.
+`GET /api/projects/{id}/activity` returns project attention, recorded attempts and queued local work. Rows include frozen profiles, cancellation and reconciliation state, and the latest recorded job update. The Runtime health panel shows separate observations from provider checks.
 
 Project settings reads a safe connection and model summary through `GET /api/projects/{id}/settings`. `POST /api/projects/{id}/team/members` accepts only the stored revision, member IDs and team enablement. It preserves other policy fields and rejects stale revisions. Unavailable stored members can be removed without silently substituting a profile. Lead reassignment remains in runtime configuration. Removing members or disabling a team requests cancellation of affected owned work; it does not claim that a process has stopped. Failed saves retain the draft, and uncertain outcomes are read back without automatic repetition.
 
@@ -214,13 +210,13 @@ Control mode stores prepared task requests and authorized frozen review packets 
 
 ## Provider capabilities
 
-`ProviderCapabilities` describes a concrete runtime's support for planning, tools, files, streaming and cost reporting. Each capability is explicitly supported, unsupported or unknown; omitted declarations remain unknown. Call `require()` with the task's required capabilities before invoking an adapter. Unsupported or unknown requirements raise `ProviderCapabilityError` with the missing capabilities.
+`ProviderCapabilities` describes a concrete runtime's support for planning, tools, files, streaming, structured output and cost reporting. Each capability is explicitly supported, unsupported or unknown. Call `require()` before invoking an adapter. Unsupported or unknown requirements raise `ProviderCapabilityError` with the missing capabilities.
 
 Declarations are immutable snapshots supplied by adapters. This contract does not assign capabilities to real providers, check authentication or health, grant file permissions, or determine prices and remaining quota. Those checks remain separate routing responsibilities.
 
-`ProviderAdapter` defines asynchronous `start`, `send`, `cancel`, `health` and `resume` operations using shared request, session and health types. Adapters must validate capabilities before starting work, reject mismatched sessions, sanitize provider errors and report unsupported operations explicitly. Cancellation acknowledgement does not imply completion, and resume reconnects an existing session without creating a replacement job. Concrete provider connections remain a separate implementation step.
+`ProviderAdapter` defines asynchronous `start`, `send`, `cancel`, `health` and `resume` operations using shared request, session and health types. The Codex, Claude and Ollama implementations validate capabilities and reject mismatched sessions. Continuation requires a confirmed turn and the same owned session.
 
-`ProviderHealth` reports one observed provider state as available, unavailable, rate limited or degraded. Every observation carries a timezone aware `observed_at` value and may include a provider supplied future `reset_at` value. The contract does not contain quota percentages or infer values that a provider did not report.
+`ProviderHealth` carries a timezone aware observation with states for availability, unavailability, rate limits, degradation and unknown status. A provider supplied future `reset_at` is optional. Remaining quota stays unknown without evidence from the provider.
 
 `RuntimeEvent` normalizes text, plan, tool, file, usage, question, error and completion output. Its envelope requires a job identity, positive sequence, concrete runtime and timezone aware timestamp, serialized in UTC. Payload fields are specific to each event kind and reject unknown fields. Usage preserves unknown values as null and represents dollar costs as decimal strings. Tool events carry call identity, name and status; file events describe changes without authorizing file access. Provider adapters remain responsible for sanitizing content before emitting events.
 
