@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from textwrap import shorten
 
 from .db import ProjectRepository
+from .logging_setup import redact_text
 from .native_execution import NativeExecutionService
 from .team_config import TeamConfigError
 from .team_store import TeamConflictError, TeamNotFoundError, TeamStoreError
@@ -33,7 +34,13 @@ class WorkspaceControl:
             return {"project_id": project_id, "team": None, "profiles": []}
         profiles = []
         for profile in system.agents:
-            candidate = replace(record.team, agent_ids=(profile.id,), lead_id=None, mode="manual")
+            candidate = replace(
+                record.team,
+                agent_ids=(profile.id,),
+                lead_id=None,
+                mode="manual",
+                fallback_agent_ids=(),
+            )
             eligible, reason = True, "Available in the configured library."
             try:
                 system.validate_project(
@@ -51,14 +58,8 @@ class WorkspaceControl:
                     NativeExecutionService._require_supported(
                         system.binding(candidate, profile.id, require_available=True)
                     )
-                    executable = (
-                        record.team.enabled
-                        and record.team.mode == "manual"
-                        and system.native_execution_enabled
-                    )
-                    reason = "Native Codex supported; authentication is not checked here."
-                    if record.team.mode != "manual":
-                        reason = "Auto Team execution is not connected."
+                    executable = record.team.enabled and system.native_execution_enabled
+                    reason = "Approved profile. See Runtime health for the latest observation."
                 except (TeamConfigError, RuntimeError):
                     reason = "Execution is unavailable for this source, role or configuration."
             if not eligible and profile.id not in record.team.agent_ids:
@@ -109,6 +110,12 @@ class WorkspaceControl:
         body = record.to_dict()
         body["revision"] = payload["revision"]
         body["team"].update(agent_ids=payload["agent_ids"], enabled=payload["enabled"])
+        if isinstance(payload["agent_ids"], list) and record.team.fallback_agent_ids:
+            body["team"]["fallback_agent_ids"] = [
+                identity
+                for identity in record.team.fallback_agent_ids
+                if identity in payload["agent_ids"]
+            ]
         self.teams.put(project_id, body)
         return self.settings(project_id)
 
@@ -134,18 +141,34 @@ class WorkspaceControl:
                 (project_id, *attention_states),
             ).fetchall()
             total = connection.execute(
-                "SELECT COUNT(*) FROM native_attempts a JOIN jobs j ON j.id=a.job_id "
-                "WHERE j.project_id=?",
-                (project_id,),
+                """SELECT (SELECT count(*) FROM native_attempts a JOIN jobs j ON j.id=a.job_id
+                    WHERE j.project_id=?) +
+                    (SELECT count(*) FROM local_queue q JOIN jobs j ON j.id=q.job_id
+                    WHERE j.project_id=? AND q.status != 'claimed')""",
+                (project_id, project_id),
             ).fetchone()[0]
             attempts = connection.execute(
-                """SELECT a.id, a.job_id, a.authorization, a.phase, a.cancel_requested,
-                a.outcome, a.created_at, j.request,
-                COALESCE((SELECT MAX(e.created_at) FROM events e WHERE e.job_id=j.id),
-                    a.created_at) AS last_event_at
-                FROM native_attempts a JOIN jobs j ON j.id=a.job_id
-                WHERE j.project_id=? ORDER BY a.held DESC, a.created_at DESC, a.id DESC LIMIT 50""",
-                (project_id,),
+                """WITH runs AS (
+                    SELECT a.id, a.job_id, a.authorization, a.phase, a.cancel_requested,
+                        a.outcome, a.created_at, j.request, a.held AS active, NULL AS queue_position
+                    FROM native_attempts a JOIN jobs j ON j.id=a.job_id WHERE j.project_id=?
+                    UNION ALL
+                    SELECT q.attempt_id, q.job_id,
+                        json_extract(j.request_snapshot,'$.agent_binding'),
+                        CASE WHEN q.status='waiting' THEN 'queued' ELSE 'settled' END,
+                        q.status='cancelled',
+                        CASE WHEN q.status='waiting' THEN NULL ELSE q.status END,
+                        q.enqueued_at, j.request, q.status='waiting',
+                        CASE WHEN q.status='waiting' THEN (SELECT count(*) FROM local_queue ahead
+                            WHERE ahead.status='waiting' AND ahead.ticket <= q.ticket) END
+                    FROM local_queue q JOIN jobs j ON j.id=q.job_id
+                    WHERE j.project_id=? AND q.status != 'claimed'
+                )
+                SELECT *, COALESCE((SELECT MAX(e.created_at) FROM events e
+                    WHERE e.job_id=runs.job_id),
+                    created_at) AS last_event_at
+                FROM runs ORDER BY active DESC, created_at DESC, id DESC LIMIT 50""",
+                (project_id, project_id),
             ).fetchall()
         rows = []
         for row in attempts:
@@ -160,12 +183,12 @@ class WorkspaceControl:
                     "attempt_id": row["id"],
                     "job_id": row["job_id"],
                     "project_id": project_id,
-                    "title": shorten(row["request"], width=100, placeholder="…"),
+                    "title": shorten(redact_text(row["request"]), width=100, placeholder="…"),
                     "profile_id": profile_id,
                     "role": role,
                     "runtime": runtime,
                     "model": model,
-                    "requires_reconciliation": row["phase"] != "settled"
+                    "requires_reconciliation": row["phase"] in {"admitted", "running", "reconcile"}
                     and self.state.native_execution_service.read(row["job_id"])[
                         "requires_reconciliation"
                     ],
@@ -174,6 +197,11 @@ class WorkspaceControl:
                     "outcome": row["outcome"],
                     "created_at": row["created_at"],
                     "last_event_at": row["last_event_at"],
+                    **(
+                        {"queue_position": row["queue_position"]}
+                        if row["queue_position"] is not None
+                        else {}
+                    ),
                 }
             )
         return {
@@ -190,7 +218,7 @@ class WorkspaceControl:
                     "job_id": row["id"],
                     "project_id": project_id,
                     "state": row["state"],
-                    "title": shorten(row["request"], width=100, placeholder="…"),
+                    "title": shorten(redact_text(row["request"]), width=100, placeholder="…"),
                     "updated_at": row["updated_at"],
                 }
                 for row in attention

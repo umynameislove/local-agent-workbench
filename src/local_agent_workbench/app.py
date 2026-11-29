@@ -105,6 +105,7 @@ from .review_bundle import (
     ReviewBundleStateError,
     ReviewBundleUnavailableError,
 )
+from .runtime_routing import RuntimeObservations
 from .scoped_files import ScopedFileError, list_directory, read_file, relative_path
 from .secret_gate import (
     PreReviewSecretGate,
@@ -169,12 +170,14 @@ def create_app(
             database, system, frozenset(project.id for project in app.state.projects)
         )
         app.state.team_repository.seed()
+        observations = RuntimeObservations()
         app.state.job_submission_service = JobSubmissionService(
             app.state.project_repository,
             app.state.job_repository,
             active_project_ids=frozenset(project.id for project in app.state.projects),
             id_factory=job_id_factory,
             teams=app.state.team_repository,
+            observations=observations,
             config_version=configuration.version if configuration else 1,
         )
         app.state.event_repository = EventRepository(database)
@@ -230,6 +233,7 @@ def create_app(
             app.state.worktree_manager,
             runtime.root,
             adapter_factory=native_adapter_factory,
+            observations=observations,
         )
         app.state.promotion_service = PromotionService(
             app.state.project_repository,
@@ -267,6 +271,7 @@ def create_app(
         app.state.recovery_service = RecoveryService(database, runtime.worktrees)
         app.state.recovery_items = app.state.recovery_service.load()
         app.state.schema_version = schema_version
+        app.state.native_execution_service.recover_queue()
         logger.info(
             "Runtime storage is ready.",
             extra={
@@ -689,6 +694,32 @@ def create_app(
         except (DatabaseError, TeamConfigError) as error:
             raise team_error(error) from error
 
+    @api.get("/api/projects/{project_id}/runtime-health")
+    async def runtime_health(request: Request, project_id: str) -> dict:
+        _project(request, project_id)
+        try:
+            providers = request.app.state.native_execution_service.configured_health(project_id)
+        except TeamNotFoundError:
+            providers = []
+        except DatabaseError as error:
+            raise team_error(error) from None
+        return {"project_id": project_id, "providers": providers}
+
+    @api.post("/api/projects/{project_id}/runtime-health")
+    async def probe_runtime_health(
+        request: Request, project_id: str, payload: Annotated[object, Body()]
+    ) -> dict:
+        _project(request, project_id)
+        if payload != {}:
+            raise HTTPException(422, "Use the configured project providers.")
+        try:
+            providers = await request.app.state.native_execution_service.refresh_health(project_id)
+        except TeamNotFoundError:
+            providers = []
+        except DatabaseError as error:
+            raise team_error(error) from None
+        return {"project_id": project_id, "providers": providers}
+
     @api.post("/api/projects/{project_id}/team/members")
     async def project_members(
         request: Request, project_id: str, payload: Annotated[object, Body()]
@@ -975,6 +1006,15 @@ def _workspace_job(job: JobRecord, *, summary: bool = False) -> dict[str, object
         "runtime": job.runtime.value,
         "model": job.model,
         "worktree_ready": job.worktree_path is not None,
+        **(
+            {
+                "needs_worktree": NativeExecutionService.needs_worktree(
+                    job.request_snapshot.get("agent_binding")
+                )
+            }
+            if "route" in job.request_snapshot
+            else {}
+        ),
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }

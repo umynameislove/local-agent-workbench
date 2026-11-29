@@ -32,13 +32,16 @@ from .project_policy import (
     require_operation,
     require_runtime,
 )
+from .runtime_routing import RouteConflict, RouteRequest, RuntimeObservations, choose_route
 from .secret_gate import SecretScanner
 from .team_config import TeamConfigError
 from .team_store import TeamRepository, TeamStoreError, encode
 from .work_order import RequestAction, WorkOrderSpec
 
 PROJECT_POLICY_VERSION = 1
-_ALLOWED_FIELDS = frozenset({"project_id", "request", "runtime", "model", "agent_id", "intent"})
+_ALLOWED_FIELDS = frozenset(
+    {"project_id", "request", "runtime", "model", "agent_id", "intent", "routing"}
+)
 _REQUIRED_FIELDS = frozenset({"project_id", "request"})
 _MAX_REQUEST_BYTES = 262_144
 
@@ -71,6 +74,7 @@ class JobSubmission:
     model: str | None = None
     agent_id: str | None = None
     intent: WorkOrderSpec | None = None
+    routing: RouteRequest | None = None
 
     @classmethod
     def from_payload(cls, payload: object) -> JobSubmission:
@@ -128,9 +132,14 @@ class JobSubmission:
             raise JobSubmissionValidationError("Remove credentials from the task request.")
         try:
             intent = WorkOrderSpec.from_payload(payload["intent"]) if "intent" in fields else None
+            routing = RouteRequest.from_payload(payload["routing"]) if "routing" in fields else None
+            if routing is not None and intent is None:
+                raise ValueError("Routing requires an explicit work order.")
         except (TypeError, ValueError):
-            raise JobSubmissionValidationError("Work order fields are invalid.") from None
-        return cls(project_id, request, runtime, model, agent_id, intent)
+            raise JobSubmissionValidationError(
+                "Work order or routing fields are invalid."
+            ) from None
+        return cls(project_id, request, runtime, model, agent_id, intent, routing)
 
 
 class JobSubmissionService:
@@ -144,6 +153,7 @@ class JobSubmissionService:
         active_project_ids: frozenset[str],
         id_factory: Callable[[], str] | None = None,
         teams: TeamRepository | None = None,
+        observations: RuntimeObservations | None = None,
         config_version: int = CONFIG_VERSION,
     ) -> None:
         if not isinstance(projects, ProjectRepository) or not isinstance(jobs, JobRepository):
@@ -159,6 +169,7 @@ class JobSubmissionService:
         self._active_project_ids = active_project_ids
         self._id_factory = id_factory or (lambda: f"job-{uuid4().hex}")
         self._teams = teams
+        self._observations = observations or RuntimeObservations()
         self._config_version = config_version
 
     async def submit(self, payload: object) -> JobRecord:
@@ -173,21 +184,52 @@ class JobSubmissionService:
     async def _resolve(self, submission: JobSubmission, source: str) -> tuple[JobSubmission, dict]:
         project = self._load_project(submission.project_id)
         binding = None
-        if submission.agent_id is not None:
+        route = None
+        if submission.agent_id is not None or submission.routing is not None:
             if self._teams is None:
                 raise JobSubmissionConflictError("Project teams are not configured.")
+            if submission.routing is not None and source == "telegram":
+                raise JobSubmissionConflictError("Telegram uses the selected project agent.")
             try:
-                binding = self._teams.snapshot(submission.project_id, submission.agent_id)
+                selection = submission.routing or RouteRequest()
+                affinity = self._affinity(project.id, selection.affinity_job_id)
+                if (
+                    selection.mode == "auto"
+                    and selection.task != "implement"
+                    and (submission.intent is not None and submission.intent.write_paths is None)
+                ):
+                    submission = replace(
+                        submission, intent=replace(submission.intent, write_paths=())
+                    )
+                try:
+                    binding, route = choose_route(
+                        self._teams,
+                        project,
+                        selection=selection,
+                        intent=submission.intent,
+                        agent_id=submission.agent_id,
+                        desired=submission.runtime,
+                        model=submission.model,
+                        affinity=affinity,
+                        observations=self._observations,
+                    )
+                except RouteConflict:
+                    if submission.intent is not None or submission.agent_id is None:
+                        raise
+                    # Older clients can keep a record even when its profile cannot execute.
+                    binding = self._teams.snapshot(project.id, submission.agent_id)
                 selected = JobRuntime(binding["connection"]["kind"])
                 selected_model = binding["model"]["model"]
                 if submission.runtime not in {JobRuntime.AUTO, selected} or (
                     submission.model is not None and submission.model != selected_model
                 ):
-                    raise TeamConfigError("Submission conflicts with selected agent.")
+                    raise TeamConfigError("Submission conflicts with the selected agent.")
                 submission = replace(submission, runtime=selected, model=selected_model)
             except (TeamConfigError, TeamStoreError, ValueError) as error:
                 raise JobSubmissionConflictError(
-                    "Selected agent is unavailable for this project."
+                    str(error)
+                    if submission.routing is not None
+                    else "Selected agent is unavailable for this project."
                 ) from error
         if project.permission_mode == "never" and submission.intent is not None:
             if submission.intent.action is RequestAction.EXECUTE:
@@ -206,6 +248,8 @@ class JobSubmissionService:
         }
         if binding is not None:
             snapshot["agent_binding"] = binding
+        if route is not None and source != "telegram":
+            snapshot["route"] = route
         if submission.intent is not None:
             try:
                 order = submission.intent.bind(project, source, repo_head, binding)
@@ -249,7 +293,21 @@ class JobSubmissionService:
             "project_id": project_id,
             "disposition": "preview",
             "work_order": snapshot["work_order"],
+            **({"route": snapshot["route"]} if "route" in snapshot else {}),
         }
+
+    def _affinity(self, project_id: str, job_id: str | None) -> dict | None:
+        if job_id is None:
+            return None
+        try:
+            job = self._jobs.get(job_id)
+        except JobRepositoryError:
+            raise JobSubmissionConflictError(
+                "A prior task is unavailable in this project."
+            ) from None
+        if job.project_id != project_id:
+            raise JobSubmissionConflictError("A prior task is unavailable in this project.")
+        return job.request_snapshot.get("agent_binding")
 
     async def prepare(self, payload: object, *, source: str = "local") -> JobCreate:
         """Freeze a validated submission before its explicit durable confirmation."""

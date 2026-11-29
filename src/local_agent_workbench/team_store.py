@@ -142,8 +142,6 @@ class TeamRepository(_Repository):
             record = self._get(connection, project_id)
             self._validate(connection, record.team)
             binding = self.system.binding(record.team, agent_id, require_available=True)
-            if record.team.mode != "manual":
-                raise TeamConfigError("Automatic team execution is not connected yet.")
             return {"revision": record.revision, **binding}
 
     def authorize(self, connection, job: JobRecord) -> dict:
@@ -161,6 +159,16 @@ class TeamRepository(_Repository):
         self._validate(connection, record.team)
         agent_id = frozen["profile"].get("id")
         current = self.system.binding(record.team, agent_id, require_available=True)
+        route = job.request_snapshot.get("route")
+        if route is not None and (
+            record.revision != frozen["revision"]
+            or route["team_revision"] != frozen["revision"]
+            or route["selected"]["agent_id"] != agent_id
+            or route["selected"]["runtime"] != current["connection"]["kind"]
+        ):
+            raise TeamConflictError(
+                "The routed assignment must be approved against the current team."
+            )
         if any(current[key] != frozen[key] for key in ("profile", "model", "connection")):
             raise TeamConflictError("Agent source or policy changed after submission.")
         row = connection.execute(
