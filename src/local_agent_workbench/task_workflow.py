@@ -29,7 +29,7 @@ class TaskWorkflow:
     def __init__(self, app, commands) -> None:
         self.app, self.commands = app, commands
 
-    def agents(self, project_id: str) -> dict:
+    def agents(self, project_id: str, *, phone: bool = False) -> dict:
         teams = self.app.state.team_repository
         try:
             record = teams.get(project_id)
@@ -42,6 +42,8 @@ class TaskWorkflow:
                 NativeExecutionService._require_supported(binding)
             except (TeamConfigError, TeamStoreError, RuntimeError):
                 continue
+            if phone and (record.team.mode != "manual" or binding["connection"]["kind"] != "codex"):
+                continue
             profiles.append(
                 {
                     "id": agent_id,
@@ -51,7 +53,16 @@ class TaskWorkflow:
                     "write_paths": binding["profile"]["allowed_write_paths"],
                 }
             )
-        return {"project_id": project_id, "revision": record.revision, "agents": profiles}
+        return {
+            "project_id": project_id,
+            "revision": record.revision,
+            "agents": profiles,
+            **(
+                {"automatic": True}
+                if record.team.enabled and record.team.mode == "auto" and not phone
+                else {}
+            ),
+        }
 
     def _job(self, job_id):
         self.app.state.native_execution_service.read(job_id)
@@ -106,6 +117,7 @@ class TaskWorkflow:
             "job_state": job.state.value,
             "agent": profile,
             "work_order": order,
+            "route": job.request_snapshot.get("route"),
             "execution": self.app.state.native_execution_service.read(job_id),
             "verification": {
                 "authorization_hash": self._key(job),

@@ -929,7 +929,7 @@ test("recorded attempts and configured profiles stay separate with exact task li
   h.node("attempt-list").children[0].fire("click"); await flush();
   assert.equal(new URL(h.url()).searchParams.get("task"), "A");
   assert.match(h.node("attempt-status").textContent, /recorded runs/);
-  assert.match(h.node("attempt-status").title, /not a provider heartbeat/);
+  assert.match(h.node("attempt-status").title, /Recorded CLI and local inference activity/);
 });
 
 test("delayed project settings and attempt reads cannot overwrite a newer A to B to A view", async () => {
@@ -1218,4 +1218,52 @@ test("system payloads are disclosed separately while model text stays readable a
   assert.equal(system.children[3].tag, "details");
   assert.equal(answer.dataset.kind, "message");
   assert.equal(answer.children[2].textContent, "The model answer <img src=x>");
+});
+
+test("runtime health keeps quota unknown and polls only the selected project", async () => {
+  const pending = deferred();
+  const h = harness({handle: (url) => {
+    if (url.endsWith("/alpha/runtime-health")) return pending.promise;
+    if (url.endsWith("/beta/runtime-health")) return reply({
+      project_id: "beta", providers: [{
+        agent_id: "beta-claude", runtime: "claude", state: "available",
+        observed_at: "2026-01-01T00:00:00Z", quota_remaining: null,
+        last_usage: {input_tokens: 11, output_tokens: 4},
+      }],
+    });
+  }});
+  await flush(); await h.clickProject("beta");
+  pending.resolve(reply({project_id: "alpha", providers: [{
+    agent_id: "alpha-codex", runtime: "codex", state: "unavailable", quota_remaining: null,
+  }]}));
+  await flush();
+  const health = h.node("runtime-health-list").children;
+  assert.equal(health.length, 1);
+  assert.match(health[0].textContent, /beta-claude.*Quota unknown.*11 in \/ 4 out/);
+  assert.equal(h.calls.some((call) => call.init.method === "POST"), false);
+  await h.node("runtime-health-refresh").fire("click"); await flush();
+  const checked = h.calls.filter((call) => call.init.method === "POST");
+  assert.deepEqual(checked.map((call) => call.url), ["/api/projects/beta/runtime-health"]);
+});
+
+test("automatic assignment presents a frozen route preview with alternatives without a start", async () => {
+  const h = harness({handle: (url) => {
+    if (url.endsWith("/alpha/agents")) return reply({project_id: "alpha", agents: [], automatic: true});
+    if (url.endsWith("/alpha/intent")) return reply({
+      project_id: "alpha", disposition: "preview",
+      work_order: {project_id: "alpha", action: "execute", agent_id: "local-review", role: "reviewer", write_paths: []},
+      route: {policy_version: 2, reason: "task_role", alternatives: [{agent_id: "cloud", reason: "project_policy"}]},
+    });
+  }});
+  await flush(); await h.chooseExecution(); h.type("Review the task fixture");
+  h.node("agent").value = ":auto";
+  await h.node("agent").fire("change");
+  h.node("assignment-route-type").value = "review";
+  await h.node("preview-assignment").fire("click"); await flush();
+  const preview = h.calls.filter((call) => call.init.method === "POST");
+  assert.deepEqual(preview.map((call) => call.url), ["/api/projects/alpha/intent"]);
+  assert.deepEqual(JSON.parse(preview[0].init.body).routing, {mode: "auto", task: "review"});
+  const visible = h.node("assignment-preview").children.map((node) => node.textContent);
+  assert.ok(visible.includes("task role · Policy v2"));
+  assert.ok(visible.includes("cloud: project policy"));
 });

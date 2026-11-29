@@ -1244,6 +1244,34 @@ MIGRATIONS += (
     ),
 )
 
+MIGRATIONS += (
+    Migration(
+        version=16,
+        name="runtime_lanes_and_local_fifo",
+        statements=(
+            "ALTER TABLE native_attempts ADD COLUMN runtime TEXT NOT NULL DEFAULT 'codex' "
+            "CHECK (runtime IN ('codex','claude','local'))",
+            "DROP INDEX one_native_writer",
+            "CREATE UNIQUE INDEX one_native_writer ON native_attempts(held) "
+            "WHERE held=1 AND runtime IN ('codex','claude')",
+            "CREATE UNIQUE INDEX one_local_inference ON native_attempts(held) "
+            "WHERE held=1 AND runtime='local'",
+            """CREATE TRIGGER native_attempt_runtime_identity
+                BEFORE UPDATE OF runtime ON native_attempts
+                WHEN NEW.runtime != OLD.runtime
+                BEGIN SELECT RAISE(ABORT, 'Native attempt runtime is immutable.'); END""",
+            """CREATE TABLE local_queue (
+                ticket INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL UNIQUE REFERENCES jobs(id) ON DELETE RESTRICT,
+                attempt_id TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL CHECK(status IN ('waiting','claimed','cancelled','blocked')),
+                enqueued_at TEXT NOT NULL DEFAULT (STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            )""",
+            "CREATE INDEX local_fifo ON local_queue(ticket) WHERE status='waiting'",
+        ),
+    ),
+)
+
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version
 
 
@@ -2006,6 +2034,10 @@ class JobRepository(_Repository):
         row = cls._select_by_id(connection, job.id)
         if row is None:
             raise JobRepositoryError("Job could not be created.")
+        route = job.request_snapshot.get("route")
+        if route is not None:
+            event = EventCreate(job.id, "runtime.route", route, "initial-runtime-route")
+            EventRepository._append(connection, event, *EventRepository._validate_event(event))
         return cls._to_record(row)
 
     @classmethod
@@ -2998,6 +3030,14 @@ class RecoveryService:
         root: Path,
     ) -> tuple[Path | None, RecoveryIssue | None]:
         if job.worktree_path is None:
+            binding = job.request_snapshot.get("agent_binding") or {}
+            if job.state is JobState.RUNNING and (
+                job.runtime is JobRuntime.LOCAL
+                or (
+                    job.runtime is JobRuntime.CLAUDE and not binding.get("profile", {}).get("tools")
+                )
+            ):
+                return None, None
             issue = (
                 RecoveryIssue.WORKTREE_REQUIRED if job.state in self._worktree_required else None
             )

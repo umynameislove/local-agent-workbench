@@ -2,25 +2,52 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from collections.abc import Callable, Mapping
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from .codex_accounts import CodexAccountPool, codex_account_slots
+from .claude_adapter import ClaudeAdapter
+from .codex_accounts import CodexAccountPool, CodexAccountSlot, codex_account_slots
 from .codex_adapter import CodexAdapter
 from .db import JobNotFoundError, JobRepository, ProjectRepository
-from .engine import AdapterStart, JobRuntime, ProviderCapability, RuntimeEventKind
+from .engine import (
+    AdapterStart,
+    JobRuntime,
+    ProviderCapability,
+    ProviderHealth,
+    ProviderHealthState,
+    RuntimeEventKind,
+)
 from .native_store import (
     NativeAttempt,
     NativeAttemptRepository,
     NativeConflictError,
     NativeStoreError,
 )
+from .ollama_adapter import OllamaAdapter
+from .project_policy import Operation, PolicyError, require_operation, require_runtime
+from .runtime_routing import RuntimeObservations, runtime_ready, stable_local_prefix
 from .team_config import AgentSystem, TeamConfigError
 from .team_store import TeamRepository, TeamStoreError, encode
 from .work_order import worker_request
 from .worktree import WorktreeManager, worktree_identity
+
+_LOCAL_BLOCKED = frozenset(
+    {
+        "ollama_unavailable",
+        "ollama_model_missing",
+        "ollama_cloud_enabled",
+        "ollama_model_changed",
+        "ollama_incompatible",
+        "ollama_remote_model",
+        "ollama_model_unsupported",
+        "ollama_context_exceeded",
+        "ollama_busy",
+    }
+)
 
 
 class NativeExecutionService:
@@ -36,6 +63,7 @@ class NativeExecutionService:
         runtime_root: Path,
         *,
         adapter_factory: Callable | None = None,
+        observations: RuntimeObservations | None = None,
     ) -> None:
         self.jobs, self.projects, self.teams = jobs, projects, teams
         self.attempts, self.worktrees, self.runtime_root = attempts, worktrees, runtime_root
@@ -43,7 +71,9 @@ class NativeExecutionService:
         self._factory = adapter_factory or self._adapter
         self._owner = uuid4().hex
         self._tasks: dict[str, asyncio.Task] = {}
-        self._adapters: dict[str, object] = {}
+        self.observations = observations or RuntimeObservations()
+        self._local_pump: asyncio.Task | None = None
+        self._closing = False
 
     @staticmethod
     def authorization_hash(job) -> str:
@@ -66,11 +96,17 @@ class NativeExecutionService:
     def read(self, job_id: str) -> dict[str, object]:
         job = self._job(job_id)
         attempt = self.attempts.get(job_id)
+        binding = job.request_snapshot.get("agent_binding")
         result: dict[str, object] = {
             "job_id": job.id,
             "enabled": self.system.native_execution_enabled,
             "authorization_hash": self.authorization_hash(job),
-            "attempt": None if attempt is None else attempt.public(),
+            "attempt": self.attempts.queued(job.id)
+            if attempt is None and job.runtime is JobRuntime.LOCAL
+            else None
+            if attempt is None
+            else attempt.public(),
+            "needs_worktree": self.needs_worktree(binding),
             "supervised_here": job.id in self._tasks and not self._tasks[job.id].done(),
             "requires_reconciliation": bool(
                 attempt
@@ -91,122 +127,280 @@ class NativeExecutionService:
             raise TeamConfigError("Native start requires the current authorization hash.")
         if payload["authorization_hash"] != self.authorization_hash(job):
             raise NativeConflictError("Native authorization changed. Reload before starting.")
-        if self.attempts.get(job_id) is not None:
+        if self.attempts.get(job_id) is not None or self.attempts.queued(job_id) is not None:
             return self.read(job_id)
         if not self.system.native_execution_enabled:
             raise NativeConflictError("Native execution is disabled in local configuration.")
         with self.attempts._connection() as connection:
-            binding = self.teams.authorize(connection, job)
+            try:
+                binding = self.teams.authorize(connection, job)
+            except TeamConfigError as error:
+                raise NativeConflictError(
+                    "The assigned project agent no longer has execution authority."
+                ) from error
         self._require_supported(binding)
         order = job.request_snapshot.get("work_order")
-        if order is not None and not order["write_paths"]:
-            raise NativeConflictError("A native work order requires an approved write scope.")
-        path = await self.worktrees.verify_bound(job)
-        identity = worktree_identity(path)
-        if identity is None:
-            raise NativeConflictError("Native execution requires an isolated linked worktree.")
+        if job.runtime is JobRuntime.CODEX and order is not None and not order["write_paths"]:
+            raise NativeConflictError("A Codex work order requires an approved write scope.")
+        if job.runtime is JobRuntime.LOCAL:
+            self.attempts.enqueue_local(job, self.teams)
+            self.recover_queue()
+            return self.read(job.id)
+        identity = {}
+        if self.needs_worktree(binding):
+            path = await self.worktrees.verify_bound(job)
+            identity = worktree_identity(path)
+            if identity is None:
+                raise NativeConflictError("Native execution requires an isolated linked worktree.")
         attempt, admitted = self.attempts.claim(job, self.teams, self._owner, identity)
         if admitted:
-            task = asyncio.create_task(self._run(attempt, job))
-            self._tasks[job.id] = task
+            self._launch(attempt, job)
         return self.read(job_id)
 
     @staticmethod
+    def needs_worktree(binding: dict | None) -> bool:
+        return bool(binding and "native_workspace" in binding["profile"]["tools"])
+
+    @staticmethod
     def _require_supported(binding: dict) -> None:
-        profile, model, source = binding["profile"], binding["model"], binding["connection"]
+        try:
+            runtime_ready(binding)
+        except TeamConfigError as error:
+            raise NativeConflictError(str(error)) from None
+
+    def _launch(self, attempt: NativeAttempt, job) -> asyncio.Task:
+        task = asyncio.create_task(self._run(attempt, job))
+        self._tasks[job.id] = task
+        return task
+
+    def recover_queue(self) -> None:
         if (
-            source["kind"] != "codex"
-            or not source["account_slot"]
-            or profile["role"] != "implementer"
-            or profile["tools"] != ["native_workspace"]
-            or not profile["allowed_write_paths"]
-            or profile["document_paths"]
-            or profile["max_steps"] is not None
-            or profile["max_output_tokens"] is not None
-            or not {"tools", "files", "streaming"} <= set(model["capabilities"])
-            or not model["verified"]
+            not self._closing
+            and self.system.native_execution_enabled
+            and (self._local_pump is None or self._local_pump.done())
+            and self.attempts.has_local_waiting()
         ):
-            raise NativeConflictError(
-                "This agent policy is not supported by the native supervisor."
+            self._local_pump = asyncio.create_task(self._dispatch_local())
+
+    async def _dispatch_local(self) -> None:
+        while not self._closing and self.attempts.has_local_waiting():
+            claim = self.attempts.claim_local(self.teams, self._owner)
+            if claim is None:
+                await asyncio.sleep(0.2)
+                continue
+            attempt, job = claim
+            await asyncio.shield(self._launch(attempt, job))
+
+    def _build_adapter(self, binding: dict):
+        source, model, profile = binding["connection"], binding["model"], binding["profile"]
+        if source["kind"] == "local":
+            return OllamaAdapter(
+                source.get("endpoint", "http://127.0.0.1:11434"),
+                model["model"],
+                model["artifact_digest"],
+                model["context_tokens"],
+                max_output_tokens=profile["max_output_tokens"],
+                thinking=profile.get("thinking"),
             )
+        if source["kind"] == "claude":
+            slot = CodexAccountSlot(
+                source["account_slot"],
+                self.runtime_root / "providers" / "claude" / source["account_slot"],
+            )
+            return ClaudeAdapter(
+                CodexAccountPool((slot,)),
+                model=model["model"],
+                max_turns=profile["max_steps"],
+            )
+        slots = codex_account_slots(self.runtime_root, (source["account_slot"],))
+        return CodexAdapter(CodexAccountPool(slots), model=model["model"])
 
     def _adapter(self, attempt: NativeAttempt):
-        slots = codex_account_slots(self.runtime_root, (attempt.account_slot,))
-        adapter = CodexAdapter(
-            CodexAccountPool(slots), model=attempt.authorization["model"]["model"]
-        )
-        return adapter
+        return self._build_adapter(attempt.authorization)
 
-    async def _consume(self, attempt: NativeAttempt, job, adapter) -> str:
+    def configured_health(self, project_id: str) -> list[dict]:
+        record = self.teams.get(project_id)
+        providers = []
+        with self.attempts._connection() as connection:
+            for identity in record.team.agent_ids:
+                binding = self._probe_binding(project_id, identity)
+                if binding is None:
+                    continue
+                usage = connection.execute(
+                    """SELECT e.payload, e.created_at FROM events e JOIN jobs j ON j.id=e.job_id
+                    WHERE j.project_id=? AND e.event_type='runtime.usage'
+                      AND json_extract(j.request_snapshot,'$.agent_binding.profile.id')=?
+                      AND json_extract(j.request_snapshot,'$.agent_binding.model.id')=?
+                      AND json_extract(j.request_snapshot,'$.agent_binding.connection.id')=?
+                    ORDER BY e.id DESC LIMIT 1""",
+                    (project_id, identity, binding["model"]["id"], binding["connection"]["id"]),
+                ).fetchone()
+                counts = None
+                if usage:
+                    payload = json.loads(usage["payload"])
+                    counts = {key: payload.get(key) for key in ("input_tokens", "output_tokens")}
+                    counts["observed_at"] = usage["created_at"]
+                providers.append(
+                    {
+                        "agent_id": identity,
+                        "runtime": binding["connection"]["kind"],
+                        **self.observations.read(binding),
+                        "last_usage": counts,
+                    }
+                )
+        return providers
+
+    def _probe_binding(self, project_id: str, agent_id: str) -> dict | None:
+        try:
+            project = self.projects.get(project_id)
+            binding = self.teams.snapshot(project_id, agent_id)
+            connection = binding["connection"]
+            require_operation(project.permission_mode, Operation.READ)
+            require_runtime(
+                project.sensitivity,
+                project.cloud_allowed,
+                connection["kind"],
+                destination=connection["id"],
+            )
+            runtime_ready(binding)
+        except (PolicyError, TeamConfigError, TeamStoreError):
+            return None
+        return binding
+
+    async def refresh_health(self, project_id: str) -> list[dict]:
+        record = self.teams.get(project_id)
+        # Probe identities only. A policy denied binding never reaches an adapter.
+        pairs = [
+            (identity, binding)
+            for identity in record.team.agent_ids
+            if (binding := self._probe_binding(project_id, identity)) is not None
+        ]
+        # Avoid per-profile subprocess storms when several roles use one source.
+        unique: dict[tuple[str, str], tuple[str, dict]] = {}
+        for identity, binding in pairs:
+            key = (encode(binding["connection"]), encode(binding["model"]))
+            unique.setdefault(key, (identity, binding))
+        await asyncio.gather(
+            *(self._refresh(project_id, identity, binding) for identity, binding in unique.values())
+        )
+        return self.configured_health(project_id)
+
+    async def _refresh(self, project_id: str, identity: str, binding: dict) -> None:
+        if self._probe_binding(project_id, identity) != binding:
+            return
+        try:
+            adapter = self._build_adapter(binding)
+            if isinstance(adapter, OllamaAdapter):
+                health, details = await adapter.observe()
+            elif await adapter.check_compatibility():
+                health, details = await adapter.health(), {}
+            else:
+                health = ProviderHealth(ProviderHealthState.UNAVAILABLE, datetime.now(UTC))
+                details = {"code": "cli_incompatible"}
+        except (OSError, ValueError, RuntimeError):
+            health, details = ProviderHealth(ProviderHealthState.UNKNOWN, datetime.now(UTC)), {}
+        if self._probe_binding(project_id, identity) == binding:
+            self.observations.record(binding, health, details)
+
+    async def _working_directory(self, attempt: NativeAttempt, job) -> Path:
+        if self.needs_worktree(attempt.authorization):
+            path = await self.worktrees.verify_bound(self.jobs.get(job.id))
+            if worktree_identity(path) != attempt.worktree_identity:
+                raise NativeConflictError("Native worktree identity changed before launch.")
+            return path
+        if job.runtime is JobRuntime.LOCAL:
+            return self.runtime_root
+        folder = (
+            self.runtime_root
+            / "cache"
+            / "cli-context"
+            / hashlib.sha256(job.id.encode()).hexdigest()
+        )
+        folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if folder.resolve(strict=True) != folder:
+            raise NativeConflictError("Native inference directory is unavailable.")
+        return folder
+
+    async def _consume(self, attempt: NativeAttempt, job, adapter) -> tuple[str, str | None]:
         self.attempts.check(attempt, self.teams)
-        compatibility = await adapter.check_compatibility()
-        if compatibility is not True:
+        if job.runtime is not JobRuntime.LOCAL and await adapter.check_compatibility() is not True:
+            self.observations.record(
+                attempt.authorization,
+                ProviderHealth(ProviderHealthState.UNAVAILABLE, datetime.now(UTC)),
+                {"code": "cli_incompatible"},
+            )
             raise NativeConflictError("The installed native CLI is incompatible.")
-        self.attempts.check(attempt, self.teams)
-        path = await self.worktrees.verify_bound(self.jobs.get(job.id))
-        if worktree_identity(path) != attempt.worktree_identity:
-            raise NativeConflictError("Native worktree identity changed before launch.")
+        path = await self._working_directory(attempt, job)
         self.attempts.check(attempt, self.teams)
         order = job.request_snapshot.get("work_order")
+        route = job.request_snapshot.get("route")
+        required = (
+            frozenset(ProviderCapability(item) for item in route["required"])
+            if route
+            else frozenset(
+                {ProviderCapability.TOOLS, ProviderCapability.FILES, ProviderCapability.STREAMING}
+            )
+        )
+        profile = attempt.authorization["profile"]
         session = await adapter.start(
             AdapterStart(
                 job.id,
                 worker_request(job.request, order),
                 path,
-                frozenset(
-                    {
-                        ProviderCapability.TOOLS,
-                        ProviderCapability.FILES,
-                        ProviderCapability.STREAMING,
-                    }
-                ),
-                tuple(
-                    attempt.authorization["profile"]["allowed_write_paths"]
-                    if order is None
-                    else order["write_paths"]
-                ),
+                required,
+                tuple(profile["allowed_write_paths"] if order is None else order["write_paths"]),
                 preserved_paths=() if order is None else tuple(order["preserve"]),
+                system_prefix=stable_local_prefix(job.request_snapshot, attempt.authorization)
+                if job.runtime is JobRuntime.LOCAL
+                else None,
+                workspace_tools=self.needs_worktree(attempt.authorization),
             )
         )
-        if session.job_id != job.id or session.runtime is not JobRuntime.CODEX:
+        if session.job_id != job.id or session.runtime is not attempt.runtime:
             raise NativeConflictError("Native session identity is invalid.")
+        self.attempts.check(attempt, self.teams)
         self.attempts.bind(attempt, session.session_id)
-        completion = None
+        final_event, failure = None, None
         sequence = 0
         async for event in adapter.stream(session):
-            if event.sequence != sequence + 1:
+            if event.sequence != sequence + 1 or final_event is not None:
                 raise NativeConflictError("Native event sequence is invalid.")
             sequence = event.sequence
-            self.attempts.check(attempt, self.teams)
-            self.attempts.append(attempt, event)
             if event.kind is RuntimeEventKind.COMPLETION:
-                if completion is not None:
-                    raise NativeConflictError("Native stream contains duplicate completion.")
-                completion = event.payload["status"]
+                final_event = event
+                continue
+            self.attempts.append(attempt, event, self.teams)
+            if event.kind is RuntimeEventKind.ERROR:
+                failure = event.payload["code"]
         if (
-            not adapter.stopped(job.id)
-            or adapter.outcome(job.id) != completion
-            or completion is None
+            final_event is None
+            or not adapter.stopped(job.id)
+            or adapter.outcome(job.id) != final_event.payload["status"]
         ):
             raise NativeConflictError("Native termination is not confirmed.")
-        return completion
+        self.attempts.append(attempt, final_event, self.teams)
+        return final_event.payload["status"], failure
 
     async def _run(self, attempt: NativeAttempt, job) -> None:
         adapter = None
         consumption = None
         outcome = "failed"
         stopped = False
+        failure = None
         try:
             adapter = self._factory(attempt)
-            if isinstance(adapter, CodexAdapter):
+            if hasattr(adapter, "install_start_guard"):
 
                 def guard() -> None:
                     self.attempts.check(attempt, self.teams)
-                    if worktree_identity(Path(attempt.worktree_path)) != attempt.worktree_identity:
+                    if (
+                        attempt.worktree_identity
+                        and worktree_identity(Path(attempt.worktree_path))
+                        != attempt.worktree_identity
+                    ):
                         raise NativeConflictError("Native worktree identity changed before launch.")
 
                 adapter.install_start_guard(guard)
-            self._adapters[job.id] = adapter
             consumption = asyncio.create_task(self._consume(attempt, job, adapter))
             deadline = asyncio.get_running_loop().time() + self.system.execution_timeout_seconds
             while not consumption.done():
@@ -216,7 +410,7 @@ class NativeExecutionService:
                 self.attempts.check(attempt, self.teams)
                 if asyncio.get_running_loop().time() >= deadline:
                     raise NativeConflictError("Native execution exceeded its time limit.")
-            outcome = await consumption
+            outcome, failure = await consumption
             stopped = adapter.stopped(job.id)
         except asyncio.CancelledError:
             outcome = "cancelled"
@@ -237,24 +431,72 @@ class NativeExecutionService:
                 stopped = True
             try:
                 if stopped:
-                    self.attempts.finish(attempt, outcome)
+                    metrics = adapter.metrics(job.id) if isinstance(adapter, OllamaAdapter) else {}
+                    if outcome == "completed":
+                        provider_details = {
+                            key: metrics[key]
+                            for key in (
+                                "backend_version",
+                                "model",
+                                "artifact_digest",
+                                "context_tokens",
+                                "installed_bytes",
+                                "supports_thinking",
+                                "resident_bytes",
+                                "vram_bytes",
+                            )
+                            if key in metrics
+                        }
+                        self.observations.record(
+                            attempt.authorization,
+                            ProviderHealth(ProviderHealthState.AVAILABLE, datetime.now(UTC)),
+                            provider_details,
+                        )
+                    elif failure in _LOCAL_BLOCKED:
+                        self.observations.record(
+                            attempt.authorization,
+                            ProviderHealth(ProviderHealthState.UNAVAILABLE, datetime.now(UTC)),
+                            {"code": failure},
+                        )
+                    elif failure in {"codex_rate_limited", "codex_auth_unavailable"}:
+                        state = (
+                            ProviderHealthState.RATE_LIMITED
+                            if failure == "codex_rate_limited"
+                            else ProviderHealthState.UNAVAILABLE
+                        )
+                        self.observations.record(
+                            attempt.authorization,
+                            ProviderHealth(state, datetime.now(UTC)),
+                            {"code": failure},
+                        )
+                    self.attempts.finish(
+                        attempt,
+                        outcome,
+                        blocked=failure in _LOCAL_BLOCKED,
+                        metrics=metrics,
+                    )
                 else:
                     self.attempts.quarantine(attempt)
             except (NativeStoreError, TeamStoreError, ValueError):
                 with suppress(NativeStoreError):
                     self.attempts.quarantine(attempt)
-            self._adapters.pop(job.id, None)
             self._tasks.pop(job.id, None)
 
     async def cancel(self, job_id: str, payload: object) -> dict[str, object]:
         self._job(job_id)
         if not isinstance(payload, Mapping) or set(payload) != {"attempt_id"}:
             raise TeamConfigError("Cancellation requires a native attempt identity.")
-        self.attempts.cancel(job_id, payload["attempt_id"])
+        if not self.attempts.cancel_queued(job_id, payload["attempt_id"]):
+            self.attempts.cancel(job_id, payload["attempt_id"])
         return self.read(job_id)
 
     async def close(self) -> None:
-        for task in self._tasks.values():
+        self._closing = True
+        if self._local_pump is not None:
+            self._local_pump.cancel()
+            await asyncio.gather(self._local_pump, return_exceptions=True)
+        tasks = tuple(self._tasks.values())
+        for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)

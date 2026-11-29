@@ -217,6 +217,7 @@ ALLOWED_JOB_TRANSITIONS: Mapping[JobState, frozenset[JobState]] = MappingProxyTy
             JobState.WAITING_INPUT,
             JobState.WAITING_APPROVAL,
             JobState.VERIFYING,
+            JobState.COMPLETED,
         ),
         JobState.WAITING_INPUT: _with_stop_states(
             JobState.PLANNING,
@@ -280,6 +281,7 @@ class ProviderCapability(StrEnum):
     TOOLS = "tools"
     FILES = "files"
     STREAMING = "streaming"
+    STRUCTURED_OUTPUT = "structured_output"
     COST_REPORTING = "cost_reporting"
 
 
@@ -355,6 +357,7 @@ class AdapterUnsupportedError(AdapterError):
 
 
 class ProviderHealthState(StrEnum):
+    UNKNOWN = "unknown"
     AVAILABLE = "available"
     UNAVAILABLE = "unavailable"
     RATE_LIMITED = "rate_limited"
@@ -444,6 +447,8 @@ class AdapterStart:
     required: frozenset[ProviderCapability] = frozenset()
     allowed_write_paths: tuple[str, ...] = (".",)
     preserved_paths: tuple[str, ...] = ()
+    system_prefix: str | None = None
+    workspace_tools: bool = False
 
     def __post_init__(self) -> None:
         _adapter_text(self.job_id, "job_id")
@@ -454,14 +459,18 @@ class AdapterStart:
             not isinstance(item, ProviderCapability) for item in self.required
         ):
             raise TypeError("Adapter requirements must be typed immutable capabilities.")
-        if not isinstance(self.allowed_write_paths, tuple) or not self.allowed_write_paths:
-            raise TypeError("Adapter allowed write paths must be a nonempty tuple.")
+        if not isinstance(self.allowed_write_paths, tuple):
+            raise TypeError("Adapter allowed write paths must be a tuple.")
         if any(not isinstance(path, str) for path in self.allowed_write_paths):
             raise TypeError("Adapter allowed write paths must contain strings.")
         if not isinstance(self.preserved_paths, tuple) or any(
             not isinstance(path, str) for path in self.preserved_paths
         ):
             raise TypeError("Adapter preserved paths must contain strings in a tuple.")
+        if self.system_prefix is not None:
+            _adapter_text(self.system_prefix, "system prefix")
+        if type(self.workspace_tools) is not bool:
+            raise TypeError("Adapter workspace tool flag must be a boolean.")
 
 
 class ProviderAdapter(Protocol):
@@ -572,7 +581,7 @@ class RuntimeEvent:
                 else:
                     _adapter_text(value, field)
         choices = {
-            RuntimeEventKind.TOOL: ("status", {"started", "completed", "failed"}),
+            RuntimeEventKind.TOOL: ("status", {"proposed", "started", "completed", "failed"}),
             RuntimeEventKind.FILE: ("action", {"created", "modified", "deleted"}),
             RuntimeEventKind.COMPLETION: ("status", {"completed", "failed", "cancelled"}),
         }

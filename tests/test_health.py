@@ -98,7 +98,7 @@ def test_serialized_health_rejects_extra_fields() -> None:
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("state", "unknown"),
+        ("state", "unrecognized"),
         ("observed_at", None),
         ("observed_at", "2026-09-13T08:00:00"),
         ("reset_at", 123),

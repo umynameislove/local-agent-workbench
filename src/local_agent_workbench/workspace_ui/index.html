@@ -413,6 +413,10 @@
               <label for="assignment-write">Write folders, one per line</label><textarea id="assignment-write" rows="2" autocomplete="off"></textarea>
               <label for="assignment-preserve">Paths to preserve, one per line</label><textarea id="assignment-preserve" rows="2" autocomplete="off"></textarea>
               <label for="assignment-stop">Stop condition</label><input id="assignment-stop" maxlength="500" autocomplete="off">
+              <div id="assignment-route-field" hidden>
+                <label for="assignment-route-type">Task type</label>
+                <select id="assignment-route-type"><option value="">Team default</option><option value="implement">Implementation</option><option value="review">Review</option><option value="plan">Planning</option><option value="triage">Triage</option><option value="answer">Answer</option></select>
+              </div>
             </div>
           </details><dl id="assignment-preview" aria-label="Assignment preview" aria-live="polite" hidden></dl>
           <p id="composer-help" class="composer-help"></p>
@@ -426,6 +430,7 @@
       <section aria-labelledby="needs-heading"><div class="compact-heading"><h2 id="needs-heading">Needs you</h2><button id="refresh" type="button">Refresh</button></div><div id="attention-list"></div></section>
       <section aria-labelledby="attempts-heading"><h2 id="attempts-heading">Runs</h2><div id="attempt-list"></div><p id="attempt-status" class="subtle" role="status">Choose a project.</p></section>
       <section aria-labelledby="team-heading"><div class="compact-heading"><h2 id="team-heading">Project team</h2><span class="count-pill">Configured</span></div><ul id="project-team" class="team-roster"></ul></section>
+      <details><summary>Runtime health</summary><section aria-label="Runtime observations"><button id="runtime-health-refresh" type="button">Check connections</button><ul id="runtime-health-list" class="team-roster" aria-live="polite"></ul></section></details>
       <section class="next-step"><h2 id="action-title" class="sr-only">New task</h2><p id="action-description" class="sr-only"></p><button id="next-action" class="primary" type="button" hidden></button></section>
       <details><summary>Task context</summary><section><h2 id="context-title">No project selected</h2><dl><dt>Data policy</dt><dd id="policy">Not available</dd><dt>Cloud permission</dt><dd id="cloud">Not available</dd><dt>Requested runtime</dt><dd id="requested-runtime">Not selected</dd><dt>Worktree</dt><dd id="worktree">Not created</dd></dl></section></details>
       <details><summary>Recorded totals</summary><section aria-labelledby="operations-heading"><h2 id="operations-heading">Tasks</h2><p id="control-status" class="subtle" role="status"></p><div class="metrics"><div class="metric"><strong id="control-attention">…</strong><span>Needs you</span></div><div class="metric"><strong id="control-queued">…</strong><span>Queued</span></div><div class="metric"><strong id="control-total">…</strong><span>Total</span></div></div><div id="runtime-roster" aria-label="Requested runtimes"></div></section></details>

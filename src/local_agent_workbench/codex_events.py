@@ -84,12 +84,12 @@ class CodexEventTranslator:
             return (*self._usage(value.get("usage")), *self.complete("completed"))
         if event_type == "turn.failed":
             return (
-                *self.error("codex_turn_failed", "Codex turn failed."),
+                *self._failure(value.get("error"), "codex_turn_failed", "Codex turn failed."),
                 *self.complete("failed"),
             )
         if event_type == "error":
             return (
-                *self.error("codex_provider_error", "Codex reported an error."),
+                *self._failure(value, "codex_provider_error", "Codex reported an error."),
                 *self.complete("failed"),
             )
         if event_type not in ("item.started", "item.updated", "item.completed"):
@@ -98,6 +98,20 @@ class CodexEventTranslator:
         if not isinstance(item, Mapping):
             return self.error("codex_invalid_event", "Codex emitted an invalid event.")
         return self._item(event_type, item)
+
+    def _failure(self, detail: object, fallback: str, message: str) -> tuple[RuntimeEvent, ...]:
+        if isinstance(detail, dict):
+            status, raw = detail.get("status"), detail.get("message")
+            observed = raw[:4096].casefold() if isinstance(raw, str) else ""
+            if (
+                status == 429
+                or "hit your usage limit" in observed
+                or "rate limit exceeded" in observed
+            ):
+                return self.error("codex_rate_limited", "Codex reported a rate or usage limit.")
+            if status in (401, 403):
+                return self.error("codex_auth_unavailable", "Codex rejected the current account.")
+        return self.error(fallback, message)
 
     def error(self, code: str, message: str) -> tuple[RuntimeEvent, ...]:
         return (

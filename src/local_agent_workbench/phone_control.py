@@ -280,7 +280,7 @@ class PhoneControl:
                 raise PhoneError("Project is invalid.")
             project = self.policy.projects[number - 1]
             self.project(project)
-            agents = self.state.task_workflow.agents(project)["agents"]
+            agents = self.state.task_workflow.agents(project, phone=True)["agents"]
             rows = [
                 [
                     button(
@@ -323,7 +323,7 @@ class PhoneControl:
                 raise PhoneError("Profile is invalid.")
             project = self.policy.projects[int(p) - 1]
             self.project(project)
-            agent = self.state.task_workflow.agents(project)["agents"][int(a) - 1]
+            agent = self.state.task_workflow.agents(project, phone=True)["agents"][int(a) - 1]
             binding = self.state.team_repository.snapshot(project, agent["id"])
             return (
                 [],
