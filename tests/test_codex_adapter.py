@@ -16,7 +16,6 @@ from local_agent_workbench.engine import (
     AdapterError,
     AdapterSession,
     AdapterStart,
-    AdapterUnsupportedError,
     JobRuntime,
     ProviderCapability,
     ProviderHealthState,
@@ -586,7 +585,7 @@ async def test_no_authenticated_account_fails_without_starting_task(
 
 
 @pytest.mark.anyio
-async def test_stream_is_single_consumer_and_restart_resume_is_explicitly_unsupported(
+async def test_resume_keeps_the_completed_owned_session_and_single_consumer_stream(
     tmp_path: Path, fake_codex: Path
 ) -> None:
     provider = adapter(tmp_path, fake_codex, ("primary",))
@@ -595,8 +594,13 @@ async def test_stream_is_single_consumer_and_restart_resume_is_explicitly_unsupp
 
     with pytest.raises(AdapterError, match="stream is unavailable"):
         await collect(provider, session)
-    with pytest.raises(AdapterUnsupportedError, match="durable account binding"):
-        await provider.resume(session)
+    assert await provider.resume(session) == session
+    fresh = CodexAdapter(
+        CodexAccountPool(codex_account_slots(tmp_path / "runtime", ("primary",))),
+        executable=str(fake_codex),
+    )
+    with pytest.raises(AdapterError, match="Unknown Codex session"):
+        await fresh.resume(session)
 
 
 @pytest.mark.anyio

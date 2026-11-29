@@ -54,6 +54,7 @@ EXPECTED_TRANSITIONS = {
         JobState.WAITING_INPUT,
         JobState.WAITING_APPROVAL,
         JobState.VERIFYING,
+        JobState.COMPLETED,
     ),
     JobState.WAITING_INPUT: with_stop_states(
         JobState.PLANNING,

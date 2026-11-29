@@ -24,6 +24,23 @@ def active_translator(tmp_path: Path, **kwargs) -> CodexEventTranslator:
     return stream
 
 
+@pytest.mark.parametrize(
+    ("status", "code"), [(429, "codex_rate_limited"), (401, "codex_auth_unavailable")]
+)
+def test_native_failure_reports_type_without_provider_diagnostic(tmp_path, status, code):
+    error, terminal = active_translator(tmp_path).feed(
+        line(
+            {
+                "type": "turn.failed",
+                "error": {"status": status, "message": "Private provider diagnostic"},
+            }
+        )
+    )
+    assert error.payload["code"] == code and error.payload["retryable"] is False
+    assert terminal.payload == {"status": "failed"}
+    assert "Private provider diagnostic" not in json.dumps(error.to_dict())
+
+
 def test_native_turn_becomes_ordered_shared_events(tmp_path: Path) -> None:
     stream = translator(tmp_path)
 
