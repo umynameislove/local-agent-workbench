@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.app import create_app
 from local_agent_workbench.approval_service import ApprovalService
@@ -134,7 +135,7 @@ async def test_all_decisions_commit_one_event_and_replay_after_restart(
     async with api.router.lifespan_context(api):
         root = prepare(api, tmp_path)
         transport = httpx.ASGITransport(app=api)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async with WorkbenchClient(transport=transport, base_url="http://localhost") as client:
             bundle = await review(client)
             first_request, retry_request = await asyncio.gather(
                 request(client, bundle["bundle_hash"]),
@@ -180,7 +181,7 @@ async def test_changed_content_and_request_input_fail_closed(tmp_path: Path) -> 
     async with api.router.lifespan_context(api):
         root = prepare(api, tmp_path)
         transport = httpx.ASGITransport(app=api)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async with WorkbenchClient(transport=transport, base_url="http://localhost") as client:
             bundle = await review(client)
             digest = bundle["bundle_hash"]
             with pytest.raises(ApprovalValidationError):
@@ -208,7 +209,7 @@ async def test_changed_content_and_request_input_fail_closed(tmp_path: Path) -> 
             )
             assert foreign_origin.status_code == 403
             remote_transport = httpx.ASGITransport(app=api, client=("192.0.2.9", 1234))
-            async with httpx.AsyncClient(
+            async with WorkbenchClient(
                 transport=remote_transport, base_url="http://localhost"
             ) as remote:
                 assert (await request(remote, digest)).status_code == 403
@@ -245,7 +246,7 @@ async def test_pending_approval_survives_application_restart(tmp_path: Path) -> 
     async with first.router.lifespan_context(first):
         prepare(first, tmp_path)
         transport = httpx.ASGITransport(app=first)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async with WorkbenchClient(transport=transport, base_url="http://localhost") as client:
             bundle = await review(client)
             pending = (await request(client, bundle["bundle_hash"])).json()
 
@@ -256,7 +257,7 @@ async def test_pending_approval_survives_application_restart(tmp_path: Path) -> 
         assert recovered[0].action is RecoveryAction.WAIT_FOR_APPROVAL
         assert recovered[0].approval.id == pending["approval_id"]
         transport = httpx.ASGITransport(app=restarted)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async with WorkbenchClient(transport=transport, base_url="http://localhost") as client:
             decided = await decide(
                 client, pending["approval_id"], bundle["bundle_hash"], "approved"
             )
@@ -270,7 +271,7 @@ async def test_request_changes_keeps_old_bundle_and_allows_new_round(tmp_path: P
     async with api.router.lifespan_context(api):
         root = prepare(api, tmp_path)
         transport = httpx.ASGITransport(app=api)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async with WorkbenchClient(transport=transport, base_url="http://localhost") as client:
             old = await review(client)
             first_id = (await request(client, old["bundle_hash"])).json()["approval_id"]
             first_decision = await decide(client, first_id, old["bundle_hash"], "changes_requested")
@@ -348,7 +349,7 @@ async def test_expiry_and_failed_event_insert_roll_back_every_state(tmp_path: Pa
         )
         api.state.approval_service = service
         transport = httpx.ASGITransport(app=api)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async with WorkbenchClient(transport=transport, base_url="http://localhost") as client:
             bundle = await review(client)
             digest = bundle["bundle_hash"]
             with sqlite3.connect(api.state.database.path) as connection:
@@ -393,7 +394,7 @@ async def test_concurrent_decision_retries_create_one_event(tmp_path: Path) -> N
     async with api.router.lifespan_context(api):
         prepare(api, tmp_path)
         transport = httpx.ASGITransport(app=api)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async with WorkbenchClient(transport=transport, base_url="http://localhost") as client:
             bundle = await review(client)
             approval_id = (await request(client, bundle["bundle_hash"])).json()["approval_id"]
             first, second = await asyncio.gather(
@@ -412,7 +413,7 @@ async def test_trusted_channels_share_the_same_decision_service(tmp_path: Path) 
     async with api.router.lifespan_context(api):
         prepare(api, tmp_path)
         transport = httpx.ASGITransport(app=api)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async with WorkbenchClient(transport=transport, base_url="http://localhost") as client:
             bundle = await review(client)
             approval_id = (await request(client, bundle["bundle_hash"])).json()["approval_id"]
             body = {"decision": "approved", "bundle_hash": bundle["bundle_hash"]}

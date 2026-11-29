@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import argparse
-import ipaddress
+import asyncio
 import os
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from textwrap import shorten
 from typing import Annotated
+from urllib.parse import unquote
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .approval_service import (
@@ -36,6 +38,9 @@ from .db import (
     JobValidationError,
     MemoryReferenceRepository,
     PlannerRepository,
+    PlannerRepositoryError,
+    PlannerValidationError,
+    ProjectNotFoundError,
     ProjectRepository,
     RecoveryService,
     ReviewBundleRepository,
@@ -62,7 +67,8 @@ from .job_submission import (
     JobSubmissionUnavailableError,
     JobSubmissionValidationError,
 )
-from .logging_setup import configure_logging
+from .local_access import GATEWAY_HEADER, LocalSessions, local_origin
+from .logging_setup import REDACTED, configure_logging, redact_text
 from .model_library import LibraryConflictError, ModelLibrary
 from .native_execution import NativeExecutionService
 from .native_store import NativeAttemptRepository, NativeConflictError, NativeStoreError
@@ -70,12 +76,14 @@ from .phone_control import PhoneControl
 from .phone_notifications import PhoneNotifications
 from .phone_policy import PhonePolicy
 from .phone_store import PhoneError
+from .planner_view import PlannerView, PlannerViewConflict
 from .planning import (
     PlanningConflictError,
     PlanningNotFoundError,
     PlanningUnavailableError,
     ReadOnlyPlanningService,
 )
+from .project_policy import Operation, PolicyError, project_snapshot, require_operation
 from .promotion import (
     PromotionConflictError,
     PromotionInputError,
@@ -97,17 +105,20 @@ from .review_bundle import (
     ReviewBundleStateError,
     ReviewBundleUnavailableError,
 )
+from .scoped_files import ScopedFileError, list_directory, read_file, relative_path
 from .secret_gate import (
     PreReviewSecretGate,
     SecretGateBlockedError,
     SecretGateConflictError,
     SecretGateNotFoundError,
     SecretGateUnavailableError,
+    SecretScanner,
 )
 from .task_workflow import TaskWorkflow, WorkflowConflictError
 from .team_config import AgentSystem, TeamConfigError
 from .team_store import TeamConflictError, TeamNotFoundError, TeamRepository, TeamStoreError
 from .verification import VerificationError, VerificationRunner
+from .verification_sandbox import isolated_test_command
 from .workspace_control import WorkspaceControl
 from .workspace_ui import asset
 from .worktree import (
@@ -125,6 +136,7 @@ def create_app(
     user_home: Path | None = None,
     job_id_factory: Callable[[], str] | None = None,
     native_adapter_factory: Callable | None = None,
+    verification_isolation: Callable = isolated_test_command,
 ) -> FastAPI:
     runtime: RuntimeHome = resolve_runtime_home(env, cwd=cwd, user_home=user_home)
     runtime_home_configured = bool(
@@ -143,8 +155,10 @@ def create_app(
         )
         database = Database(runtime.state_db)
         schema_version = database.initialize()
+        app.state.sessions = LocalSessions(runtime.root)
         app.state.runtime = runtime
         app.state.database = database
+        app.state.has_project_configuration = configuration is not None
         app.state.project_repository = ProjectRepository(database)
         app.state.projects = tuple(
             app.state.project_repository.register(project) for project in configured_projects
@@ -173,6 +187,7 @@ def create_app(
             database, retention=configuration.retention if configuration else RetentionConfig()
         )
         app.state.planner_repository = PlannerRepository(database)
+        app.state.planner_view = PlannerView(database)
         app.state.usage_repository = UsageRepository(database)
         app.state.memory_reference_repository = MemoryReferenceRepository(database)
         app.state.verification_repository = VerificationRepository(database)
@@ -226,6 +241,7 @@ def create_app(
             app.state.worktree_manager,
             app.state.approval_service,
             runtime.cache,
+            teams=app.state.team_repository,
         )
         app.state.retention_service = RetentionService(
             app.state.job_repository,
@@ -240,6 +256,7 @@ def create_app(
         app.state.verification_runner = VerificationRunner(
             app.state.job_repository,
             app.state.verification_repository,
+            isolate=verification_isolation,
         )
         app.state.task_workflow = TaskWorkflow(
             app, configuration.verification_commands if configuration else {}
@@ -268,18 +285,45 @@ def create_app(
 
     api = FastAPI(title="Local Agent Workbench", version=APP_VERSION, lifespan=lifespan)
 
+    @api.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, error: RequestValidationError) -> Response:
+        return JSONResponse({"detail": "Request fields are invalid."}, status_code=422)
+
     @api.middleware("http")
     async def local_boundary(request: Request, call_next: Callable) -> Response:
         try:
-            _check_local_origin(request)
+            origin = local_origin(request)
+            path = request.url.path
+            if path.startswith("/api/") and path not in {"/api/health", "/api/session"}:
+                request.app.state.sessions.require(request, origin)
+                _check_project_scope(request)
         except HTTPException as error:
             response = JSONResponse({"detail": error.detail}, status_code=error.status_code)
         else:
-            response = await call_next(request)
+            try:
+                response = await call_next(request)
+            except Exception as error:
+                logger.error(
+                    "Request could not be completed.",
+                    extra={
+                        "event": "api.request.failed",
+                        "context": {"category": type(error).__name__},
+                    },
+                )
+                response = JSONResponse(
+                    {"detail": "Request failed. Reload to reconcile state."}, 500
+                )
+            if request.method == "GET" and path in {"/", "/api/session"}:
+                request.app.state.sessions.issue(response, origin)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         return response
+
+    @api.get("/api/session", include_in_schema=False)
+    async def session() -> Response:
+        return Response(status_code=204)
 
     @api.get("/", include_in_schema=False)
     async def workspace() -> Response:
@@ -454,11 +498,16 @@ def create_app(
 
     @api.get("/api/control")
     async def control_status(request: Request, project_id: str) -> dict[str, object]:
-        project = next((item for item in request.app.state.projects if item.id == project_id), None)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project does not exist.")
+        project = _project(request, project_id)
         try:
-            counts = request.app.state.job_repository.count_by_runtime_and_state(project_id)
+            remote = GATEWAY_HEADER in request.headers
+            counts = (
+                {}
+                if remote and project.sensitivity in {"internal", "restricted"}
+                else request.app.state.job_repository.count_by_runtime_and_state(
+                    project_id, remote=remote
+                )
+            )
         except JobRepositoryError as error:
             raise HTTPException(status_code=503, detail="Control status is unavailable.") from error
         states: dict[str, int] = {}
@@ -503,6 +552,11 @@ def create_app(
         request: Request,
         payload: Annotated[object, Body()],
     ) -> dict[str, object]:
+        scope = _supplied_scope(request)
+        if scope is not None and (
+            not isinstance(payload, Mapping) or payload.get("project_id") != scope
+        ):
+            raise HTTPException(404, "Project does not exist in this scope.")
         service: JobSubmissionService = request.app.state.job_submission_service
         try:
             job = await service.submit(payload)
@@ -519,10 +573,82 @@ def create_app(
             "id": job.id,
             "model": job.model,
             "project_id": job.project_id,
-            "request": job.request,
+            "request": _workspace_job(job)["request"],
             "runtime": job.runtime.value,
             "state": job.state.value,
         }
+
+    @api.post("/api/projects/{project_id}/intent")
+    async def preview_intent(request: Request, project_id: str, payload: Annotated[object, Body()]):
+        try:
+            return await request.app.state.job_submission_service.preview(project_id, payload)
+        except JobSubmissionValidationError as error:
+            raise HTTPException(422, str(error)) from None
+        except JobSubmissionNotFoundError as error:
+            raise HTTPException(404, str(error)) from None
+        except JobSubmissionConflictError as error:
+            raise HTTPException(409, str(error)) from None
+        except JobSubmissionUnavailableError as error:
+            raise HTTPException(503, str(error)) from None
+
+    @api.get("/api/projects/{project_id}/jobs/{job_id}/work-order")
+    def read_work_order(request: Request, project_id: str, job_id: str) -> dict:
+        _project(request, project_id)
+        job = _project_job(request, project_id, job_id)
+        order = job.request_snapshot.get("work_order")
+        return {"project_id": project_id, "job_id": job_id, "work_order": order}
+
+    @api.get("/api/projects/{project_id}/planner")
+    def read_planner(request: Request, project_id: str) -> dict:
+        _project(request, project_id)
+        try:
+            return request.app.state.planner_view.read(project_id)
+        except PlannerRepositoryError:
+            raise HTTPException(503, "Planner is unavailable.") from None
+
+    @api.post("/api/projects/{project_id}/planner/items", status_code=201)
+    def add_planner_item(request: Request, project_id: str, payload: Annotated[object, Body()]):
+        _project(request, project_id)
+        try:
+            return request.app.state.planner_view.add(project_id, payload)
+        except PlannerValidationError as error:
+            raise HTTPException(422, str(error)) from None
+        except PlannerViewConflict as error:
+            raise HTTPException(409, str(error)) from None
+        except PlannerRepositoryError:
+            raise HTTPException(503, "Planner is unavailable.") from None
+
+    @api.get("/api/projects/{project_id}/files")
+    async def project_files(
+        request: Request, project_id: str, path: str = ".", job_id: str | None = None
+    ):
+        root = await _file_root(request, project_id, job_id)
+        try:
+            entries, truncated = await asyncio.to_thread(
+                list_directory, root, relative_path(path, allow_root=True), limit=200
+            )
+        except ScopedFileError:
+            raise HTTPException(404, "Directory is unavailable in this scope.") from None
+        return {
+            "project_id": project_id,
+            "job_id": job_id,
+            "entries": entries,
+            "truncated": truncated,
+        }
+
+    @api.get("/api/projects/{project_id}/file")
+    async def project_file(request: Request, project_id: str, path: str, job_id: str | None = None):
+        root = await _file_root(request, project_id, job_id)
+        try:
+            data = await asyncio.to_thread(
+                read_file, root, relative_path(path), maximum_bytes=262_144
+            )
+            content = data.decode("utf-8")
+            if "\x00" in content or SecretScanner.text_findings(content):
+                raise ScopedFileError("File content cannot be previewed.")
+        except (ScopedFileError, UnicodeError):
+            raise HTTPException(404, "File cannot be previewed in this scope.") from None
+        return {"project_id": project_id, "job_id": job_id, "path": path, "text": content}
 
     def team_error(error: Exception) -> HTTPException:
         if isinstance(error, (JobNotFoundError, TeamNotFoundError)):
@@ -725,6 +851,8 @@ def create_app(
             return service.read(job_id)
         except ReviewBundleMissingError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
+        except ReviewBundleStateError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except ReviewBundleUnavailableError as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
 
@@ -836,10 +964,13 @@ def create_app(
 
 
 def _workspace_job(job: JobRecord, *, summary: bool = False) -> dict[str, object]:
+    safe_request = (
+        REDACTED if SecretScanner.text_findings(job.request) else redact_text(job.request)
+    )
     result: dict[str, object] = {
         "id": job.id,
         "project_id": job.project_id,
-        "title": shorten(job.request, width=100, placeholder="…"),
+        "title": shorten(safe_request, width=100, placeholder="…"),
         "state": job.state.value,
         "runtime": job.runtime.value,
         "model": job.model,
@@ -848,24 +979,85 @@ def _workspace_job(job: JobRecord, *, summary: bool = False) -> dict[str, object
         "updated_at": job.updated_at,
     }
     if not summary:
-        result["request"] = job.request
+        result["request"] = safe_request
     return result
 
 
-def _check_local_origin(request: Request) -> None:
-    if request.url.hostname not in {"127.0.0.1", "localhost", "::1"}:
-        raise HTTPException(status_code=403, detail="Workbench requires a local host.")
+def _project(request: Request, project_id: str):
+    if project_id not in {project.id for project in request.app.state.projects}:
+        raise HTTPException(404, "Project does not exist.")
     try:
-        client = ipaddress.ip_address(request.client.host) if request.client else None
-    except ValueError:
-        client = None
-    if client is None or not client.is_loopback:
-        raise HTTPException(status_code=403, detail="Workbench requires a local client.")
-    origin = request.headers.get("origin")
-    if origin is not None and origin != f"{request.url.scheme}://{request.headers.get('host')}":
-        raise HTTPException(status_code=403, detail="Cross origin requests are not allowed.")
-    if request.headers.get("sec-fetch-site") == "cross-site":
-        raise HTTPException(status_code=403, detail="Cross site requests are not allowed.")
+        return request.app.state.project_repository.get(project_id)
+    except ProjectNotFoundError:
+        raise HTTPException(404, "Project does not exist.") from None
+    except DatabaseError:
+        raise HTTPException(503, "Project state is unavailable.") from None
+
+
+def _project_job(request: Request, project_id: str | None, job_id: str) -> JobRecord:
+    try:
+        job = request.app.state.job_repository.get(job_id)
+    except (JobNotFoundError, JobValidationError):
+        raise HTTPException(404, "Task does not exist in this project.") from None
+    except JobRepositoryError:
+        raise HTTPException(503, "Task state is unavailable.") from None
+    if project_id is not None and job.project_id != project_id:
+        raise HTTPException(404, "Task does not exist in this project.")
+    return job
+
+
+def _supplied_scope(request: Request) -> str | None:
+    supplied = [unquote(value) for value in request.headers.getlist("x-workbench-project")]
+    if len(set(supplied)) > 1:
+        raise HTTPException(400, "Request project scope is ambiguous.")
+    return supplied[0] if supplied else None
+
+
+def _check_project_scope(request: Request) -> None:
+    scope = _supplied_scope(request)
+    parts = request.url.path.split("/")
+    supplied = [] if scope is None else [scope]
+    if parts[2:3] in (["jobs"], ["control"]):
+        supplied.extend(request.query_params.getlist("project_id"))
+    if len(set(supplied)) > 1:
+        raise HTTPException(400, "Request project scope is ambiguous.")
+    project_id = supplied[0] if supplied else None
+    if project_id is not None:
+        _project(request, project_id)
+    if len(parts) < 4:
+        return
+    if parts[2] == "projects" and project_id is not None and parts[3] != project_id:
+        raise HTTPException(404, "Project does not exist.")
+    if parts[2] not in {"jobs", "approvals"} or (
+        project_id is None and not request.app.state.has_project_configuration
+    ):
+        return
+    job_id = parts[3]
+    if parts[2] == "approvals":
+        try:
+            job_id = request.app.state.approval_repository.get(parts[3]).job_id
+        except DatabaseError:
+            raise HTTPException(404, "Approval does not exist in this project.") from None
+    job = _project_job(request, project_id, job_id)
+    if project_id is None:
+        _project(request, job.project_id)
+
+
+async def _file_root(request: Request, project_id: str, job_id: str | None) -> Path:
+    project = _project(request, project_id)
+    try:
+        require_operation(project.permission_mode, Operation.READ)
+    except PolicyError:
+        raise HTTPException(403, "Project policy prohibits file access.") from None
+    if job_id is None:
+        return Path(project.root)
+    job = _project_job(request, project_id, job_id)
+    if project_snapshot(project) != job.request_snapshot.get("project"):
+        raise HTTPException(409, "Task project policy has changed.")
+    try:
+        return await request.app.state.worktree_manager.verify_bound(job)
+    except (WorktreeConflictError, WorktreeUnavailableError):
+        raise HTTPException(409, "Task worktree is unavailable.") from None
 
 
 app = create_app()
@@ -888,7 +1080,14 @@ def main(argv: list[str] | None = None) -> None:
 
     import uvicorn
 
-    uvicorn.run("local_agent_workbench.app:app", host="127.0.0.1", port=8765, reload=False)
+    uvicorn.run(
+        "local_agent_workbench.app:app",
+        host="127.0.0.1",
+        port=8765,
+        reload=False,
+        proxy_headers=False,
+        access_log=False,
+    )
 
 
 if __name__ == "__main__":

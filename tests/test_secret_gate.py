@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.app import create_app
 from local_agent_workbench.db import (
@@ -306,7 +307,7 @@ async def test_api_reports_sanitized_block_then_allows_clean_retry(tmp_path: Pat
         api.state.job_repository.create(job(worktree, base))
         (worktree / "proposal.txt").write_text(f"api_key={secret}\n", encoding="utf-8")
         transport = httpx.ASGITransport(app=api)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async with WorkbenchClient(transport=transport, base_url="http://localhost") as client:
             blocked = await client.post("/api/jobs/job-001/review-readiness")
             (worktree / "proposal.txt").write_text("safe=true\n", encoding="utf-8")
             passed = await client.post("/api/jobs/job-001/review-readiness")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
+from .db import JobRepository
 from .phone_control import button, packet
 from .phone_store import PhoneError
 
@@ -27,12 +28,13 @@ class PhoneNotifications:
         with self.store._write_connection() as connection:
             cursor = self.store.cursor(connection)
             records = connection.execute(
-                """SELECT e.id,e.job_id,e.event_type,e.payload,j.project_id,j.state,j.updated_at
-                FROM events e JOIN jobs j ON j.id=e.job_id WHERE e.id>? ORDER BY e.id LIMIT 200""",
+                f"""SELECT e.id,e.job_id,e.event_type,e.payload,jobs.project_id,jobs.state,
+                jobs.updated_at,{JobRepository.REMOTE_SCOPE} AS remote_ok
+                FROM events e JOIN jobs ON jobs.id=e.job_id WHERE e.id>? ORDER BY e.id LIMIT 200""",
                 (cursor["event_id"],),
             ).fetchall()
             for row in records:
-                if row["project_id"] not in self.control.policy.projects:
+                if row["project_id"] not in self.control.policy.projects or not row["remote_ok"]:
                     continue
                 try:
                     self.control.project(row["project_id"], connection)
@@ -134,6 +136,10 @@ class PhoneNotifications:
             except PhoneError:
                 return False
         subject = json.loads(row["subject"])
+        if "job_id" in subject and not self.control.task_in_scope(
+            connection, subject["job_id"], row["project_id"]
+        ):
+            return False
         if row["kind"] == "review":
             if not self.control.policy.review_content:
                 return False

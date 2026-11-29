@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .db import DatabaseError, JobRecord, ProjectRepository, _Repository
+from .project_policy import PolicyError, effective_sensitivity, project_snapshot, require_runtime
 from .team_config import AgentSystem, ProjectTeam, TeamConfigError
 
 
@@ -162,17 +163,46 @@ class TeamRepository(_Repository):
         current = self.system.binding(record.team, agent_id, require_available=True)
         if any(current[key] != frozen[key] for key in ("profile", "model", "connection")):
             raise TeamConflictError("Agent source or policy changed after submission.")
-        project = connection.execute(
+        row = connection.execute(
             "SELECT * FROM projects WHERE id = ?", (job.project_id,)
         ).fetchone()
-        project = ProjectRepository._to_record(project)
-        expected = {
-            "id": project.id,
-            "root": project.root,
-            "sensitivity": project.sensitivity.value,
-            "cloud_allowed": project.cloud_allowed,
-            "permission_mode": project.permission_mode.value,
-        }
-        if job.request_snapshot.get("project") != expected:
+        if row is None:
+            raise TeamConflictError("Project is unavailable.")
+        project = ProjectRepository._to_record(row)
+        if job.request_snapshot.get("project") != project_snapshot(project):
             raise TeamConflictError("Project policy changed after submission.")
+        order = job.request_snapshot.get("work_order")
+        if order is not None:
+            model_source = current["connection"]
+            if (
+                order["action"] != "execute"
+                or order["project_id"] != project.id
+                or order["agent_id"] != agent_id
+                or order["base_commit"] != job.request_snapshot.get("repo_head")
+                or (
+                    model_source["kind"] != "local"
+                    and order["destinations"]
+                    != [{"kind": model_source["kind"], "connection_id": model_source["id"]}]
+                )
+            ):
+                raise TeamConflictError("Work order does not bind the selected project and source.")
+            try:
+                require_runtime(
+                    effective_sensitivity(project.sensitivity, order["sensitivity"]),
+                    project.cloud_allowed,
+                    model_source["kind"],
+                    destination=model_source["id"],
+                )
+            except PolicyError as error:
+                raise TeamConflictError(str(error)) from None
+            dependencies = order["depends_on"]
+            if dependencies:
+                placeholders = ", ".join("?" for _ in dependencies)
+                complete = connection.execute(
+                    f"SELECT count(*) FROM jobs WHERE id IN ({placeholders}) "
+                    "AND project_id = ? AND state = 'completed'",
+                    (*dependencies, job.project_id),
+                ).fetchone()[0]
+                if complete != len(dependencies):
+                    raise TeamConflictError("Work order prerequisites are not complete.")
         return frozen

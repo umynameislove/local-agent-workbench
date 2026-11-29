@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.app import create_app, main
 from local_agent_workbench.db import (
@@ -120,7 +121,7 @@ async def test_health_and_bootstrap_contracts(tmp_path: Path) -> None:
         assert isinstance(api.state.recovery_service, RecoveryService)
         assert api.state.recovery_items == ()
         transport = httpx.ASGITransport(app=api)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async with WorkbenchClient(transport=transport, base_url="http://localhost") as client:
             health = await client.get("/api/health")
             bootstrap = await client.get("/api/bootstrap")
 
@@ -216,5 +217,10 @@ def test_default_command_still_starts_local_server(monkeypatch: pytest.MonkeyPat
     main([])
 
     start_server.assert_called_once_with(
-        "local_agent_workbench.app:app", host="127.0.0.1", port=8765, reload=False
+        "local_agent_workbench.app:app",
+        host="127.0.0.1",
+        port=8765,
+        reload=False,
+        proxy_headers=False,
+        access_log=False,
     )

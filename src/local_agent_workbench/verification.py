@@ -7,9 +7,10 @@ import math
 import os
 import stat
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .db import (
     JobNotFoundError,
@@ -29,6 +30,17 @@ from .engine import (
     VerificationOutcome,
     run_process,
 )
+from .secret_material import findings as secret_findings
+from .verification_sandbox import IsolationUnavailable
+
+_CREDENTIAL_OPTIONS = {"--api-key", "--authorization", "--password", "--secret", "--token"}
+
+
+def contains_credentials(argv: tuple[str, ...]) -> bool:
+    return any(
+        arg.partition("=")[0].casefold() in _CREDENTIAL_OPTIONS or secret_findings(arg)
+        for arg in argv
+    )
 
 
 class VerificationError(RuntimeError):
@@ -66,6 +78,8 @@ class VerificationCommand:
         serialized = json.dumps(self.argv, ensure_ascii=False, separators=(",", ":"))
         if len(serialized.encode("utf-8")) > 65_536:
             raise ValueError("Verification command arguments are too large.")
+        if contains_credentials(self.argv):
+            raise ValueError("Verification commands cannot carry credentials.")
         if (
             type(self.timeout_seconds) not in (int, float)
             or not math.isfinite(self.timeout_seconds)
@@ -83,11 +97,14 @@ class VerificationRunner:
         evidence: VerificationRepository,
         *,
         environment: Mapping[str, str] | None = None,
+        isolate: Callable[[tuple[str, ...], Path, Path, Mapping[str, str]], tuple[str, ...]]
+        | None = None,
     ) -> None:
         if not isinstance(jobs, JobRepository) or not isinstance(evidence, VerificationRepository):
             raise TypeError("Verification requires job and evidence repositories.")
         self._jobs = jobs
         self._evidence = evidence
+        self._isolate = isolate
         self._environment = self._validate_environment(
             self._default_environment() if environment is None else environment
         )
@@ -106,12 +123,7 @@ class VerificationRunner:
             worktree = self._load_worktree(normalized_job_id)
             started = time.monotonic_ns()
             try:
-                result = await run_process(
-                    command.argv,
-                    cwd=worktree,
-                    env=self._environment,
-                    timeout=command.timeout_seconds,
-                )
+                result = await self._execute(command, worktree)
                 stdout = result.stdout
                 stderr = result.stderr
                 exit_code = result.returncode
@@ -123,10 +135,11 @@ class VerificationRunner:
                 stderr = error.stderr
                 exit_code = None
                 outcome = VerificationOutcome.TIMED_OUT
-            except ProcessRunnerError as error:
+            except (IsolationUnavailable, OSError, ProcessRunnerError) as error:
                 raise VerificationUnavailableError(
                     "Verification command could not be executed."
                 ) from error
+
             duration_ms = max(0, (time.monotonic_ns() - started + 999_999) // 1_000_000)
             evidence = VerificationCreate(
                 job_id=normalized_job_id,
@@ -144,6 +157,19 @@ class VerificationRunner:
                 raise VerificationUnavailableError(
                     "Verification evidence could not be recorded."
                 ) from error
+
+    async def _execute(self, command: VerificationCommand, worktree: Path):
+        if self._isolate is None:
+            return await run_process(
+                command.argv, cwd=worktree, env=self._environment, timeout=command.timeout_seconds
+            )
+        with TemporaryDirectory(prefix="workbench-check-") as temporary:
+            scratch = Path(temporary).resolve()
+            environment = {**self._environment, "TMPDIR": str(scratch), "HOME": str(scratch)}
+            isolated = self._isolate(command.argv, worktree, scratch, environment)
+            return await run_process(
+                isolated, cwd=worktree, env=environment, timeout=command.timeout_seconds
+            )
 
     def _load_worktree(self, job_id: str) -> Path:
         try:

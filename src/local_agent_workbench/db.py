@@ -1949,13 +1949,23 @@ class JobRepository(_Repository):
             ).fetchall()
         return tuple(self._to_record(row) for row in rows)
 
-    def count_by_runtime_and_state(self, project_id: str) -> dict[str, dict[str, int]]:
+    REMOTE_SCOPE = """(
+        coalesce(json_extract(jobs.request_snapshot, '$.project.sensitivity'), 'private')
+            IN ('public', 'private')
+        AND coalesce(json_extract(jobs.request_snapshot, '$.work_order.sensitivity'), 'private')
+            IN ('public', 'private')
+    )"""
+
+    def count_by_runtime_and_state(
+        self, project_id: str, *, remote: bool = False
+    ) -> dict[str, dict[str, int]]:
         project_id = self._validate_text(project_id, field="project_id")
+        scope = f"AND {self.REMOTE_SCOPE}" if remote else ""
         with self._connection() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT runtime, state, COUNT(*) AS count FROM jobs
-                WHERE project_id = ? GROUP BY runtime, state
+                WHERE project_id = ? {scope} GROUP BY runtime, state
                 """,
                 (project_id,),
             ).fetchall()

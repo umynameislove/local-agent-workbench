@@ -7,6 +7,9 @@ from dataclasses import asdict, dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
+from .keychain import KeychainError, keychain_service_name
+from .project_policy import Operation, PolicyError, require_operation, require_runtime
+
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,191}\Z")
 _KINDS = {"codex", "claude", "local", "openrouter"}
 _ROLES = {"lead", "reader", "implementer", "reviewer", "local_assistant", "advice"}
@@ -99,12 +102,13 @@ class Connection:
         ):
             raise TeamConfigError("Native account slot is invalid.")
         ref = data.get("credential_ref")
-        if ref is not None and (
-            not isinstance(ref, str)
-            or not ref.startswith("keychain:")
-            or _ID.fullmatch(ref) is None
-        ):
-            raise TeamConfigError("Only a Keychain reference may identify a credential.")
+        if ref is not None:
+            try:
+                keychain_service_name(ref)
+            except KeychainError:
+                raise TeamConfigError(
+                    "Only a Keychain reference may identify a credential."
+                ) from None
         if (slot is not None and kind not in {"codex", "claude"}) or (
             ref is not None and kind != "openrouter"
         ):
@@ -294,12 +298,19 @@ class AgentSystem:
         self.validate_team(team)
         for identity in team.agent_ids:
             binding = self.binding(team, identity)
-            if binding["connection"]["kind"] != "local" and (
-                sensitivity in {"internal", "restricted"} or not cloud_allowed
-            ):
-                raise TeamConfigError("Project policy prohibits this cloud profile.")
-            if binding["profile"]["allowed_write_paths"] and permission_mode != "sandboxed-write":
-                raise TeamConfigError("Project policy prohibits this writable profile.")
+            connection = binding["connection"]
+            try:
+                require_operation(
+                    permission_mode,
+                    Operation.WRITE
+                    if binding["profile"]["allowed_write_paths"]
+                    else Operation.READ,
+                )
+                require_runtime(
+                    sensitivity, cloud_allowed, connection["kind"], destination=connection["id"]
+                )
+            except PolicyError as error:
+                raise TeamConfigError(str(error)) from None
 
     def binding(
         self, team: ProjectTeam, agent_id: str, *, require_available: bool = False

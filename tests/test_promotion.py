@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.app import create_app
 from local_agent_workbench.engine import (
@@ -120,7 +121,7 @@ async def test_promotes_only_approved_patch_without_commit_or_push(tmp_path: Pat
     async with api.router.lifespan_context(api):
         project, worktree = fixture(api, tmp_path)
         base = git(project, "rev-parse", "HEAD")
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -150,7 +151,7 @@ async def test_preflight_rejects_changed_evidence_without_target_write(
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         project, worktree = fixture(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -209,7 +210,7 @@ async def test_failed_apply_requires_reconciliation_and_never_retries(
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         project, _ = fixture(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -241,7 +242,7 @@ async def test_durable_start_failure_never_calls_apply(tmp_path: Path) -> None:
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         project, _ = fixture(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -265,7 +266,7 @@ async def test_staged_index_change_blocks_promotion_even_with_clean_files(tmp_pa
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         project, _ = fixture(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -284,7 +285,7 @@ async def test_ignored_existing_file_cannot_be_overwritten(tmp_path: Path) -> No
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         project, _ = fixture(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -301,7 +302,7 @@ async def test_concurrent_retry_applies_once(tmp_path: Path) -> None:
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         project, _ = fixture(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -325,7 +326,7 @@ async def test_post_apply_extra_change_is_not_claimed_complete(
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         project, _ = fixture(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -353,7 +354,7 @@ async def test_completed_event_failure_keeps_reconciliation_state(tmp_path: Path
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         project, _ = fixture(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -380,7 +381,7 @@ async def test_promotion_rejects_cross_origin_client(tmp_path: Path) -> None:
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         project, _ = fixture(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -401,7 +402,7 @@ async def test_external_project_lock_blocks_before_writing(tmp_path: Path) -> No
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         project, _ = fixture(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -419,7 +420,7 @@ async def test_git_rename_is_promoted_from_reviewed_patch(tmp_path: Path) -> Non
         project, worktree = fixture(api, tmp_path)
         (worktree / "removed.txt").write_text("remove me\n", encoding="utf-8")
         git(worktree, "mv", "removed.txt", "moved.txt")
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -439,7 +440,7 @@ async def test_restart_does_not_retry_uncertain_apply(
     api = create_app({"AGENT_WORKBENCH_HOME": str(runtime)})
     async with api.router.lifespan_context(api):
         project, _ = fixture(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             approval_id, bundle_hash = await approved(client)
@@ -458,7 +459,7 @@ async def test_restart_does_not_retry_uncertain_apply(
     restarted = create_app({"AGENT_WORKBENCH_HOME": str(runtime)})
     async with restarted.router.lifespan_context(restarted):
         assert restarted.state.recovery_items[0].action is RecoveryAction.RECONCILE_IN_FLIGHT
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=restarted), base_url="http://localhost"
         ) as client:
             retry = await promote(client, approval_id, bundle_hash)
@@ -472,7 +473,7 @@ async def test_promote_requires_valid_approved_binding(tmp_path: Path) -> None:
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         project, _ = fixture(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             readiness = await client.post("/api/jobs/job-001/review-readiness")

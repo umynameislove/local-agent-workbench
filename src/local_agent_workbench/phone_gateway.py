@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 from urllib.request import Request
 
+from .local_access import gateway_headers
 from .telegram_gateway import BotPollerLock, GatewayError, TelegramGateway
 
 
 class PhoneGateway(TelegramGateway):
     def __init__(self, *args, runtime, allow_review_content=False, **kwargs):
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, runtime=runtime, **kwargs)
         self._lock = None
         bot = self._telegram("getMe", {})
         if (
@@ -41,10 +42,14 @@ class PhoneGateway(TelegramGateway):
         return {"bot_id": self.bot_id, "owner_id": self.owner_id}
 
     def _local(self, operation, payload):
+        try:
+            headers = gateway_headers(self._runtime)
+        except OSError:
+            raise GatewayError("The local backend session is unavailable.") from None
         request = Request(
             f"http://127.0.0.1:{self.port}/api/phone/{operation}",
             data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **headers},
             method="POST",
         )
         return self._read_json(request, 30)

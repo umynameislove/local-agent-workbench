@@ -125,6 +125,15 @@
     .runtime-field { min-width: 0; display: flex; align-items: center; gap: 5px; }
     .runtime-field select { max-width: 205px; font-size: 11px; min-height: 30px; padding: 4px 6px; border-color: transparent; }
     #create-task { margin-left: auto; min-height: 32px; font-size: 12px; }
+    #preview-assignment { font-size: 12px; }
+    #assignment-preview { margin: 8px 0 0; display: grid; grid-template-columns: auto minmax(0, 1fr);
+      gap: 3px 10px; max-height: 140px; overflow: auto; font-size: 12px; }
+    #assignment-preview dt { color: var(--muted); }
+    #assignment-preview dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+    .assignment-fields { max-height: 175px; overflow-y: auto; padding: 6px 2px; }
+    .assignment-fields label { display: block; margin-top: 6px; font-size: 12px; }
+    .assignment-fields input, .assignment-fields textarea { width: 100%; }
+    .assignment-fields textarea { min-height: 36px; }
     .model-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 2px 0; }
     .model-bar button { border-color: transparent; color: var(--muted); font-size: 11px;
       min-height: 28px; padding: 4px 7px; max-width: 100%; overflow-wrap: anywhere; text-align: left; }
@@ -391,10 +400,22 @@
           <label for="prompt" class="sr-only">New task request</label>
           <textarea id="prompt" name="request" autocomplete="off" placeholder="Describe a task for this project…" aria-describedby="composer-help" required disabled></textarea>
           <div class="composer-actions">
+            <div class="runtime-field"><label for="intent-action" class="sr-only">Request action</label><select id="intent-action" name="action" disabled><option value="draft">Draft preview</option><option value="answer">Answer preview</option><option value="read">Read preview</option><option value="diagnose">Diagnosis preview</option><option value="execute">New task</option></select></div>
             <div class="runtime-field"><label for="agent" class="sr-only">Project agent</label><select id="agent" name="agent" disabled><option value="">Record only, no worker</option></select></div>
             <div class="runtime-field"><label for="runtime" class="sr-only">Requested runtime</label><select id="runtime" name="runtime" disabled><option value="auto">Auto</option><option value="codex">Codex</option><option value="claude">Claude</option><option value="local">Local</option></select></div>
-            <button id="create-task" class="primary" type="submit" disabled>Create task</button>
-          </div><p id="composer-help" class="composer-help"></p>
+            <button id="preview-assignment" type="button" hidden>Preview scope</button>
+            <button id="create-task" class="primary" type="submit" disabled>Preview</button>
+          </div>
+          <details id="assignment-options"><summary>Assignment</summary>
+            <div class="assignment-fields">
+              <label for="assignment-output">Deliverable</label><input id="assignment-output" maxlength="500" autocomplete="off">
+              <label for="assignment-checks">Checks, one per line</label><textarea id="assignment-checks" rows="2" autocomplete="off"></textarea>
+              <label for="assignment-write">Write folders, one per line</label><textarea id="assignment-write" rows="2" autocomplete="off"></textarea>
+              <label for="assignment-preserve">Paths to preserve, one per line</label><textarea id="assignment-preserve" rows="2" autocomplete="off"></textarea>
+              <label for="assignment-stop">Stop condition</label><input id="assignment-stop" maxlength="500" autocomplete="off">
+            </div>
+          </details><dl id="assignment-preview" aria-label="Assignment preview" aria-live="polite" hidden></dl>
+          <p id="composer-help" class="composer-help"></p>
         </form>
         <div class="model-bar"><button id="model-open" type="button" aria-haspopup="dialog" disabled>Model: Record only</button><button id="effort-control" type="button" disabled title="Effort is managed by the native account. This dashboard does not override it.">Effort: Account default</button></div>
         <button id="new-from-history" class="history-compose" type="button">＋ Start a new task</button>

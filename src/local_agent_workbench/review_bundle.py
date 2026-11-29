@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 from .db import (
@@ -27,7 +28,9 @@ from .diff_service import DiffServiceError, ReadOnlyDiffService
 from .diff_types import DiffContentKind, DiffStatus, UnifiedDiff, valid_object_id
 from .engine import JobState, VerificationOutcome
 from .logging_setup import REDACTED, redact_text
+from .project_policy import PolicyError
 from .secret_gate import SecretScanner
+from .work_order import require_change_scope
 
 
 class ReviewBundleError(RuntimeError):
@@ -90,7 +93,15 @@ class ReviewBundleService:
             )
             if readiness is None or readiness.payload.get("scan_digest") != scan.digest:
                 raise ReviewBundleStateError("Review content changed after the secret scan.")
+            paths = tuple(
+                path for entry in diff.files for path in (entry.path, entry.previous_path) if path
+            )
+            try:
+                require_change_scope(job.request_snapshot, paths)
+            except PolicyError as error:
+                raise ReviewBundleStateError(str(error)) from None
             payload = self._payload(job, readiness, diff, scan.digest, checks)
+            self._require_safe_bundle(payload)
             try:
                 record = self._bundles.create(job, readiness, payload)
             except ReviewBundleConflictError as error:
@@ -106,7 +117,16 @@ class ReviewBundleService:
             raise ReviewBundleMissingError("Review bundle does not exist.") from error
         except ReviewBundleRepositoryError as error:
             raise ReviewBundleUnavailableError("Review bundle is unavailable.") from error
+        self._require_safe_bundle(record.payload)
         return self._response(record)
+
+    @staticmethod
+    def _require_safe_bundle(payload: Mapping) -> None:
+        for entry in payload["diff"]["files"]:
+            for field in ("path", "previous_path", "patch"):
+                value = entry.get(field)
+                if isinstance(value, str) and SecretScanner.text_findings(value):
+                    raise ReviewBundleStateError("Review contains credential material.")
 
     def _load_job(self, job_id: str) -> JobRecord:
         try:
@@ -188,7 +208,7 @@ class ReviewBundleService:
 
     @staticmethod
     def _safe_text(value: str) -> str:
-        if SecretScanner._matches(value):
+        if SecretScanner.text_findings(value):
             return REDACTED
         return redact_text(value)
 

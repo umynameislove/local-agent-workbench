@@ -3,12 +3,13 @@ from __future__ import annotations
 import hashlib
 import string
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
 from .db import (
     JobAlreadyExistsError,
+    JobNotFoundError,
     JobRecord,
     JobRepository,
     JobRepositoryError,
@@ -22,14 +23,22 @@ from .engine import (
     JobCreate,
     JobRuntime,
     ProcessRunnerError,
-    ProjectConfig,
     run_process,
 )
+from .project_policy import (
+    Operation,
+    PolicyError,
+    project_snapshot,
+    require_operation,
+    require_runtime,
+)
+from .secret_gate import SecretScanner
 from .team_config import TeamConfigError
-from .team_store import TeamRepository, TeamStoreError
+from .team_store import TeamRepository, TeamStoreError, encode
+from .work_order import RequestAction, WorkOrderSpec
 
 PROJECT_POLICY_VERSION = 1
-_ALLOWED_FIELDS = frozenset({"project_id", "request", "runtime", "model", "agent_id"})
+_ALLOWED_FIELDS = frozenset({"project_id", "request", "runtime", "model", "agent_id", "intent"})
 _REQUIRED_FIELDS = frozenset({"project_id", "request"})
 _MAX_REQUEST_BYTES = 262_144
 
@@ -61,6 +70,7 @@ class JobSubmission:
     runtime: JobRuntime = JobRuntime.AUTO
     model: str | None = None
     agent_id: str | None = None
+    intent: WorkOrderSpec | None = None
 
     @classmethod
     def from_payload(cls, payload: object) -> JobSubmission:
@@ -98,7 +108,11 @@ class JobSubmission:
         except ValueError:
             raise JobSubmissionValidationError("Job runtime is invalid.") from None
         if model is not None and (
-            not isinstance(model, str) or not model or model != model.strip() or "\x00" in model
+            not isinstance(model, str)
+            or not model
+            or model != model.strip()
+            or "\x00" in model
+            or SecretScanner.text_findings(model)
         ):
             raise JobSubmissionValidationError("Job model is invalid.")
         agent_id = payload.get("agent_id")
@@ -110,7 +124,13 @@ class JobSubmission:
             or "\x00" in agent_id
         ):
             raise JobSubmissionValidationError("Job agent identity is invalid.")
-        return cls(project_id, request, runtime, model, agent_id)
+        if SecretScanner.text_findings(request):
+            raise JobSubmissionValidationError("Remove credentials from the task request.")
+        try:
+            intent = WorkOrderSpec.from_payload(payload["intent"]) if "intent" in fields else None
+        except (TypeError, ValueError):
+            raise JobSubmissionValidationError("Work order fields are invalid.") from None
+        return cls(project_id, request, runtime, model, agent_id, intent)
 
 
 class JobSubmissionService:
@@ -150,9 +170,7 @@ class JobSubmissionService:
         except JobRepositoryError as error:
             raise JobSubmissionUnavailableError("Job storage is unavailable.") from error
 
-    async def prepare(self, payload: object) -> JobCreate:
-        """Freeze a validated submission before its explicit durable confirmation."""
-        submission = JobSubmission.from_payload(payload)
+    async def _resolve(self, submission: JobSubmission, source: str) -> tuple[JobSubmission, dict]:
         project = self._load_project(submission.project_id)
         binding = None
         if submission.agent_id is not None:
@@ -166,29 +184,79 @@ class JobSubmissionService:
                     submission.model is not None and submission.model != selected_model
                 ):
                     raise TeamConfigError("Submission conflicts with selected agent.")
-                submission = JobSubmission(
-                    submission.project_id,
-                    submission.request,
-                    selected,
-                    selected_model,
-                    submission.agent_id,
-                )
+                submission = replace(submission, runtime=selected, model=selected_model)
             except (TeamConfigError, TeamStoreError, ValueError) as error:
                 raise JobSubmissionConflictError(
                     "Selected agent is unavailable for this project."
                 ) from error
-        repo_head = await self._read_repo_head(Path(project.root))
+        if project.permission_mode == "never" and submission.intent is not None:
+            if submission.intent.action is RequestAction.EXECUTE:
+                raise JobSubmissionConflictError("Project policy prohibits this operation.")
+            repo_head = None
+        else:
+            repo_head = await self._read_repo_head(Path(project.root))
         snapshot = {
             "config_version": self._config_version,
             "model": submission.model,
             "policy_version": PROJECT_POLICY_VERSION,
-            "project": self._project_snapshot(project.to_config()),
+            "project": project_snapshot(project),
             "prompt_hash": f"sha256:{hashlib.sha256(submission.request.encode()).hexdigest()}",
             "repo_head": repo_head,
             "runtime": submission.runtime.value,
         }
         if binding is not None:
             snapshot["agent_binding"] = binding
+        if submission.intent is not None:
+            try:
+                order = submission.intent.bind(project, source, repo_head, binding)
+                if SecretScanner.text_findings(encode(order)):
+                    raise PolicyError("Remove credentials from the work order.")
+                if submission.intent.action is RequestAction.EXECUTE:
+                    require_operation(
+                        project.permission_mode,
+                        Operation.WRITE if order["write_paths"] else Operation.READ,
+                    )
+                    if binding is not None:
+                        connection = binding["connection"]
+                        require_runtime(
+                            order["sensitivity"],
+                            project.cloud_allowed,
+                            connection["kind"],
+                            destination=connection["id"],
+                        )
+                for identity in order["depends_on"]:
+                    if self._jobs.get(identity).project_id != project.id:
+                        raise PolicyError("Work order dependencies must belong to this project.")
+            except JobNotFoundError:
+                raise JobSubmissionConflictError("Work order dependency is unavailable.") from None
+            except JobRepositoryError:
+                raise JobSubmissionUnavailableError(
+                    "Work order dependency cannot be read."
+                ) from None
+            except PolicyError as error:
+                raise JobSubmissionConflictError(str(error)) from None
+            snapshot["work_order"] = order
+        return submission, snapshot
+
+    async def preview(self, project_id: str, payload: object) -> dict:
+        submission = JobSubmission.from_payload(payload)
+        if submission.project_id != project_id:
+            raise JobSubmissionNotFoundError("Project does not exist.")
+        if submission.intent is None:
+            raise JobSubmissionValidationError("Select the request action before previewing.")
+        _, snapshot = await self._resolve(submission, "preview")
+        return {
+            "project_id": project_id,
+            "disposition": "preview",
+            "work_order": snapshot["work_order"],
+        }
+
+    async def prepare(self, payload: object, *, source: str = "local") -> JobCreate:
+        """Freeze a validated submission before its explicit durable confirmation."""
+        submission = JobSubmission.from_payload(payload)
+        if submission.intent is not None and submission.intent.action is not RequestAction.EXECUTE:
+            raise JobSubmissionValidationError("This request action only prepares a preview.")
+        submission, snapshot = await self._resolve(submission, source)
         return JobCreate(
             id=self._id_factory(),
             project_id=submission.project_id,
@@ -216,7 +284,7 @@ class JobSubmissionService:
                     )
                 return existing
             project = self._load_project(job.project_id)
-            if self._project_snapshot(project.to_config()) != job.request_snapshot["project"]:
+            if project_snapshot(project) != job.request_snapshot["project"]:
                 raise JobSubmissionConflictError("Project policy changed before confirmation.")
             if self._teams is None:
                 raise JobSubmissionConflictError("Project team is unavailable.")
@@ -266,13 +334,3 @@ class JobSubmissionService:
         ):
             raise JobSubmissionConflictError("Project repository returned an invalid commit.")
         return head.lower()
-
-    @staticmethod
-    def _project_snapshot(project: ProjectConfig) -> dict[str, object]:
-        return {
-            "cloud_allowed": project.cloud_allowed,
-            "id": project.id,
-            "permission_mode": project.permission_mode.value,
-            "root": project.root,
-            "sensitivity": project.sensitivity.value,
-        }

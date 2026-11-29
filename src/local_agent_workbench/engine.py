@@ -443,6 +443,7 @@ class AdapterStart:
     worktree: Path
     required: frozenset[ProviderCapability] = frozenset()
     allowed_write_paths: tuple[str, ...] = (".",)
+    preserved_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _adapter_text(self.job_id, "job_id")
@@ -457,6 +458,10 @@ class AdapterStart:
             raise TypeError("Adapter allowed write paths must be a nonempty tuple.")
         if any(not isinstance(path, str) for path in self.allowed_write_paths):
             raise TypeError("Adapter allowed write paths must contain strings.")
+        if not isinstance(self.preserved_paths, tuple) or any(
+            not isinstance(path, str) for path in self.preserved_paths
+        ):
+            raise TypeError("Adapter preserved paths must contain strings in a tuple.")
 
 
 class ProviderAdapter(Protocol):

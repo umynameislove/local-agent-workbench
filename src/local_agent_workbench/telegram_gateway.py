@@ -10,12 +10,14 @@ import stat
 import sys
 import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .db import Database, DatabaseError
 from .engine import ConfigurationError, resolve_runtime_home
+from .local_access import gateway_headers
 from .remote_commands import RemoteJournal, RemoteJournalError
 
 
@@ -81,6 +83,7 @@ class TelegramGateway:
         read_json: Callable[[Request, int], object] = _read_json,
         clock: Callable[[], float] = time.time,
         journal: RemoteJournal | None = None,
+        runtime: Path | None = None,
     ) -> None:
         if not re.fullmatch(r"[0-9]{5,20}:[A-Za-z0-9_-]{20,128}", token):
             raise GatewayError("Bot token format is invalid.")
@@ -101,6 +104,7 @@ class TelegramGateway:
         self._token = token
         self.owner_id, self.projects, self.port = owner_id, tuple(projects), port
         self._read_json, self._clock = read_json, clock
+        self._runtime = runtime
         self.offset = 0
         self._last_update = self._clock()
         self._journal = journal
@@ -130,12 +134,19 @@ class TelegramGateway:
             raise GatewayError("Telegram rejected the request. No message was retried.")
         return response.get("result")
 
+    def _status_request(self, query: str) -> Request:
+        try:
+            headers = {} if self._runtime is None else gateway_headers(self._runtime)
+        except OSError:
+            raise GatewayError("The local backend session is unavailable.") from None
+        return Request(f"http://127.0.0.1:{self.port}/api/control?{query}", headers=headers)
+
     def status(self) -> str:
         self._egress_projects = []
         lines = ["Local Agent Workbench", "Recorded task states, not live agent health."]
         for index, project in enumerate(self.projects, start=1):
             query = urlencode({"project_id": project})
-            data = self._read_json(Request(f"http://127.0.0.1:{self.port}/api/control?{query}"), 5)
+            data = self._read_json(self._status_request(query), 5)
             if not isinstance(data, dict) or data.get("project_id") != project:
                 raise GatewayError("Local status is unavailable.")
             sensitivity = data.get("sensitivity")
@@ -270,9 +281,7 @@ class TelegramGateway:
                 raise GatewayError("Stored reply scope is invalid.") from None
             for project in reply["projects"]:
                 query = urlencode({"project_id": project})
-                current = self._read_json(
-                    Request(f"http://127.0.0.1:{self.port}/api/control?{query}"), 5
-                )
+                current = self._read_json(self._status_request(query), 5)
                 permitted = (
                     permitted
                     and isinstance(current, dict)
@@ -366,7 +375,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise GatewayError("Review content requires phone control mode.")
             poller = BotPollerLock(runtime.root, token.split(":", 1)[0])
             gateway = TelegramGateway(
-                token, args.owner_id, args.project, port=args.port, journal=RemoteJournal(database)
+                token,
+                args.owner_id,
+                args.project,
+                port=args.port,
+                journal=RemoteJournal(database),
+                runtime=runtime.root,
             )
             print("Status reader started. No execution commands are enabled.")
         while True:

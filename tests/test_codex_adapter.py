@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 import textwrap
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,9 @@ def fake_codex(tmp_path: Path) -> Path:
                 raise SystemExit(0 if (home / "authenticated").is_file() else 1)
             if command == ["exec", "--help"]:
                 print("--json --sandbox --cd --ignore-user-config --ignore-rules --strict-config")
+                raise SystemExit(0)
+            if command == ["sandbox", "--help"]:
+                print("--permission-profile")
                 raise SystemExit(0)
             if not command or command[0] != "exec":
                 raise SystemExit(2)
@@ -273,16 +277,18 @@ async def test_start_uses_safe_flags_stdin_and_filtered_environment(
     assert "--ignore-user-config" in arguments
     assert "--ignore-rules" in arguments
     assert "--strict-config" in arguments
-    assert arguments[arguments.index("--sandbox") + 1] == "workspace-write"
+    assert "--sandbox" not in arguments
+    assert 'default_permissions="workbench"' in arguments
     assert 'approval_policy="never"' in arguments
-    assert "sandbox_workspace_write.network_access=false" in arguments
-    assert "sandbox_workspace_write.exclude_tmpdir_env_var=true" in arguments
-    assert "sandbox_workspace_write.exclude_slash_tmp=true" in arguments
+    assert "permissions.workbench.network.enabled=false" in arguments
     assert "allow_login_shell=false" in arguments
     assert 'web_search="disabled"' in arguments
     assert "features.apps=false" in arguments
     assert "features.hooks=false" in arguments
+    assert "features.plugins=false" in arguments
     assert "agents.enabled=false" in arguments
+    trust = next(value for value in arguments if value.startswith("projects="))
+    assert tomllib.loads(trust)["projects"] == {str(tmp_path): {"trust_level": "untrusted"}}
     assert "--approve-for-me" not in arguments
     assert "--dangerously-bypass-approvals-and-sandbox" not in arguments
     assert arguments[arguments.index("--model") + 1] == "gpt-test"
@@ -290,7 +296,7 @@ async def test_start_uses_safe_flags_stdin_and_filtered_environment(
 
 
 @pytest.mark.anyio
-async def test_explicit_allowed_directories_become_the_only_codex_workspace_roots(
+async def test_explicit_allowed_directories_become_the_only_codex_write_roots(
     tmp_path: Path,
     fake_codex: Path,
 ) -> None:
@@ -317,12 +323,19 @@ async def test_explicit_allowed_directories_become_the_only_codex_workspace_root
     await collect(provider, session)
     arguments = calls(pool.slots[0].home)[0]["args"]
 
-    assert arguments[arguments.index("--cd") + 1] == str(source)
-    assert arguments[arguments.index("--add-dir") + 1] == str(docs)
-    assert str(tmp_path) not in (
-        arguments[arguments.index("--cd") + 1],
-        arguments[arguments.index("--add-dir") + 1],
+    assert arguments[arguments.index("--cd") + 1] == str(tmp_path)
+    assert "--add-dir" not in arguments
+    access = next(
+        value for value in arguments if value.startswith("permissions.workbench.filesystem=")
     )
+    assert tomllib.loads(access)["permissions"]["workbench"]["filesystem"] == {
+        ":minimal": "read",
+        ":tmpdir": "deny",
+        ":slash_tmp": "deny",
+        str(tmp_path): "read",
+        str(source): "write",
+        str(docs): "write",
+    }
 
 
 @pytest.mark.anyio
@@ -445,18 +458,18 @@ async def test_followup_stays_on_original_account_and_preserves_sequence(
     resume_index = resume_arguments.index("resume")
     assert resume_arguments[resume_index + 1] == session.session_id
     assert resume_arguments[-1] == "-"
-    assert resume_arguments[resume_arguments.index("--sandbox") + 1] == "workspace-write"
+    assert "--sandbox" not in resume_arguments
+    assert 'default_permissions="workbench"' in resume_arguments
     assert "--ignore-rules" in resume_arguments
     assert "--strict-config" in resume_arguments
     assert resume_arguments[resume_arguments.index("--cd") + 1] == str(tmp_path)
     assert 'approval_policy="never"' in resume_arguments
-    assert "sandbox_workspace_write.network_access=false" in resume_arguments
-    assert "sandbox_workspace_write.exclude_tmpdir_env_var=true" in resume_arguments
-    assert "sandbox_workspace_write.exclude_slash_tmp=true" in resume_arguments
+    assert "permissions.workbench.network.enabled=false" in resume_arguments
     assert "allow_login_shell=false" in resume_arguments
     assert 'web_search="disabled"' in resume_arguments
     assert "features.apps=false" in resume_arguments
     assert "features.hooks=false" in resume_arguments
+    assert "features.plugins=false" in resume_arguments
     assert "agents.enabled=false" in resume_arguments
     assert "--approve-for-me" not in resume_arguments
     assert "--dangerously-bypass-approvals-and-sandbox" not in resume_arguments

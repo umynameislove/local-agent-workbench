@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 import pytest
 from test_approval_service import decide, prepare, request, review
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.app import create_app
 from local_agent_workbench.engine import JobState, JobUpdate
@@ -20,7 +21,7 @@ async def scenario(tmp_path: Path):
     api = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with api.router.lifespan_context(api):
         root = prepare(api, tmp_path)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             yield api, client, root
@@ -82,7 +83,7 @@ async def test_pending_read_recovers_same_identity_after_restart(tmp_path: Path)
     restarted = create_app({"AGENT_WORKBENCH_HOME": str(tmp_path / "runtime")})
     async with (
         restarted.router.lifespan_context(restarted),
-        httpx.AsyncClient(
+        WorkbenchClient(
             transport=httpx.ASGITransport(app=restarted), base_url="http://localhost"
         ) as client,
     ):

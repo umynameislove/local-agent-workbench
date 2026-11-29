@@ -125,6 +125,7 @@ function harness(options = {}) {
   return {node, streams, calls, jobs, response, clickTask, clickProject,
     focused: () => document.activeElement,
     handle(callback) { handler = callback; }, url() { return currentURL; },
+    chooseExecution() { node("intent-action").value = "execute"; return node("intent-action").fire("change"); },
     type(value) { node("prompt").value = value; node("prompt").fire("input"); },
     async tick() { for (const [id, callback] of [...timers]) { timers.delete(id); callback(); } await flush(); },
     async advance(ms) { elapsed += ms; for (const callback of intervals) callback(); await flush(); },
@@ -213,7 +214,7 @@ test("a late task detail cannot overwrite the selected task", async () => {
   await h.clickTask("A"); await h.clickTask("B");
   delayed.resolve(h.response(job("A"))); await flush();
   assert.equal(h.node("request-text").textContent, "Request B");
-  assert.equal(h.streams.at(-1).url, "/api/jobs/B/events");
+  assert.equal(h.streams.at(-1).url, "/api/jobs/B/events?project_id=alpha");
 });
 
 test("a late project list cannot replace a newer project or erase its draft", async () => {
@@ -227,6 +228,7 @@ test("a late project list cannot replace a newer project or erase its draft", as
 
 test("uncertain submission is attempted once and retains the request", async () => {
   const h = harness(); await flush(); const delayed = deferred();
+  await h.chooseExecution();
   h.handle((url, init) => url === "/api/jobs" && init.method === "POST" ? delayed.promise : undefined);
   h.type("Do not duplicate"); const pending = h.node("composer").fire("submit");
   h.node("composer").fire("submit"); assert.equal(h.node("create-task").disabled, true);
@@ -236,8 +238,52 @@ test("uncertain submission is attempted once and retains the request", async () 
   assert.match(h.node("notice").textContent, /may already have succeeded/);
 });
 
+test("drafting a quoted command previews the correct project without creating a job", async () => {
+  const h = harness(); await flush();
+  assert.equal(h.node("intent-action").value, "draft");
+  h.node("assignment-output").value = "Draft a command"; await h.node("assignment-output").fire("input");
+  h.type('Read the old instruction "push now" and draft a safe response.');
+  h.handle((url, init) => {
+    if (url !== "/api/projects/alpha/intent") return undefined;
+    const data = JSON.parse(init.body);
+    assert.equal(data.project_id, "alpha");
+    assert.equal(data.intent.action, "draft");
+    assert.equal(data.intent.deliverable, "Draft a command");
+    assert.equal(init.headers["X-Workbench-Action"], "1");
+    return h.response({project_id: "alpha", disposition: "preview", work_order: {project_id: "alpha", ...data.intent}});
+  });
+  await h.node("composer").fire("submit");
+  assert.equal(h.calls.filter((call) => call.url === "/api/jobs" && call.init.method === "POST").length, 0);
+  assert.equal(h.node("assignment-preview").hidden, false);
+  assert.ok(h.node("assignment-preview").children.some((item) => item.textContent === "Draft a command"));
+  assert.match(h.node("prompt").value, /push now/);
+  h.type("Updated request"); assert.equal(h.node("assignment-preview").hidden, true);
+});
+
+test("preparing execution shows the frozen destination and scope without creating a task", async () => {
+  const h = harness(); await flush(); await h.chooseExecution();
+  h.type("Create in alpha");
+  h.node("assignment-write").value = "src";
+  h.node("assignment-stop").value = "Stop if the target changes";
+  h.handle((url, init) => {
+    if (url !== "/api/projects/alpha/intent") return undefined;
+    const {intent} = JSON.parse(init.body);
+    assert.deepEqual(intent.write_paths, ["src"]);
+    assert.equal(intent.stop_when, "Stop if the target changes");
+    return h.response({project_id: "alpha", disposition: "preview", work_order: {
+      project_id: "alpha", ...intent, destinations: [{kind: "codex", connection_id: "configured-slot"}],
+    }});
+  });
+  await h.node("preview-assignment").fire("click");
+  assert.deepEqual(writes(h).map((call) => call.url), ["/api/projects/alpha/intent"]);
+  const displayed = h.node("assignment-preview").children.map((item) => item.textContent);
+  assert.ok(["configured-slot", "src", "Stop if the target changes"].every((value) => displayed.includes(value)));
+  await h.clickProject("beta"); assert.equal(h.node("assignment-preview").hidden, true);
+});
+
 test("submission keeps its project identity if navigation changes before success", async () => {
   const h = harness(); await flush(); const delayed = deferred();
+  await h.chooseExecution();
   h.handle((url, init) => url === "/api/jobs" && init.method === "POST" ? delayed.promise : undefined);
   h.type("Create for alpha"); const pending = h.node("composer").fire("submit");
   await h.clickProject("beta"); delayed.resolve(h.response(job("created", "alpha"), 201));
@@ -247,10 +293,12 @@ test("submission keeps its project identity if navigation changes before success
 
 test("confirmed late creation clears an unchanged draft without stealing a new-task selection", async () => {
   const h = harness(); await flush(); const delayed = deferred();
+  await h.chooseExecution();
   h.handle((url, init) => url === "/api/jobs" && init.method === "POST" ? delayed.promise : undefined);
   h.type("Confirmed once"); const pending = h.node("composer").fire("submit");
   h.node("new-task").fire("click"); delayed.resolve(h.response(job("created"), 201)); await pending;
   assert.equal(h.node("prompt").value, "");
+  assert.equal(h.node("intent-action").value, "draft");
   assert.equal(new URL(h.url()).searchParams.get("task"), null);
   assert.equal(h.node("create-task").disabled, true);
 });
@@ -258,6 +306,7 @@ test("confirmed late creation clears an unchanged draft without stealing a new-t
 test("navigation during the post-submit history refresh is never overwritten", async () => {
   for (const target of ["project", "task"]) {
     const h = harness(); await flush(); const delayed = deferred();
+    await h.chooseExecution();
     h.handle((url) => url.includes("project_id=alpha") ? delayed.promise : undefined);
     h.type("Create without stealing selection"); const pending = h.node("composer").fire("submit");
     await flush();
@@ -305,6 +354,7 @@ test("a full new page cannot leave intermediate task history unreachable", async
 
 test("one detail-loaded new task cannot hide a gap in the paginated history", async () => {
   const h = harness({jobs: Array.from({length: 50}, (_, n) => job(`old-${n}`))}); await flush();
+  await h.chooseExecution();
   let listFailed = true;
   const recent = Array.from({length: 50}, (_, n) => job(n === 0 ? "created" : `recent-${n}`));
   h.handle((url, init) => {
@@ -358,6 +408,7 @@ test("oversized UTF8 requests stay local without a submission", async () => {
 
 test("keyboard submission ignores composition and locks a single pending request", async () => {
   const h = harness(); await flush(); const delayed = deferred();
+  await h.chooseExecution();
   h.handle((url, init) => url === "/api/jobs" && init.method === "POST" ? delayed.promise : undefined);
   h.type("Keyboard request");
   h.node("prompt").fire("keydown", {key: "Enter", ctrlKey: true, isComposing: true});
@@ -451,7 +502,7 @@ test("loading and URL reload are read only; original ID, scope and expiry preced
   assert.equal(h.node("review-id").textContent, "permission-A");
   assert.equal(h.node("review-hash").textContent, h.snapshot.bundle_hash);
   assert.match(h.node("review-scope").textContent, /Project alpha · Task A · 1 changed file/);
-  assert.match(h.node("review-expiry").textContent, /Original decision deadline/);
+  assert.match(h.node("review-expiry").textContent, /Approval deadline/);
   assert.equal(h.node("review-diff").hidden, true);
   await enableDecision(h);
   assert.equal(h.node("review-approve").disabled, false);
@@ -733,12 +784,13 @@ const executionFixture = (id = "A", state = "queued") => ({
 test("project agent selection is frozen in submission and never inferred from a runtime preference", async () => {
   const h = harness({handle: (url) => url === "/api/projects/alpha/agents"
     ? {ok: true, status: 200, json: async () => ({project_id: "alpha", agents: [{id: "coder", runtime: "codex", role: "implementer", model: "configured"}]})} : undefined});
-  await flush();
+  await flush(); await h.chooseExecution();
   h.node("agent").value = "coder"; await h.node("agent").fire("change");
   h.node("prompt").value = "Bounded task"; await h.node("prompt").fire("input");
   assert.equal(h.node("runtime").disabled, true);
   await h.node("composer").fire("submit"); await flush();
-  assert.deepEqual(decisionBody(h), {project_id: "alpha", request: "Bounded task", runtime: "auto", agent_id: "coder"});
+  assert.deepEqual(decisionBody(h), {project_id: "alpha", request: "Bounded task", runtime: "auto", agent_id: "coder",
+    intent: {action: "execute", deliverable: null, criteria: [], preserve: []}});
   assert.equal(writes(h).some((c) => c.url.endsWith("/execution")), false);
 });
 
@@ -959,7 +1011,7 @@ test("a removed draft profile does not silently become a record-only request", a
   const h = harness({handle: (url) => url.endsWith("/alpha/agents")
     ? reply({project_id: "alpha", agents: available ? [{id: "coder", runtime: "codex", role: "implementer"}] : []})
     : projectHandle(url)});
-  await flush(); h.type("Preserve my worker intent"); h.node("agent").value = "coder"; h.node("agent").fire("change");
+  await flush(); await h.chooseExecution(); h.type("Preserve my worker intent"); h.node("agent").value = "coder"; h.node("agent").fire("change");
   available = false; await h.clickProject("beta"); await h.clickProject("alpha");
   assert.equal(h.node("agent").value, "coder");
   assert.equal(h.node("create-task").disabled, true);
@@ -1063,6 +1115,7 @@ test("settings navigation and searchable models select a profile without startin
   await h.node("settings-close").fire("click");
   assert.equal(h.node("settings").open, false);
   assert.equal(h.focused(), h.node("global-settings"));
+  await h.chooseExecution();
   await h.node("model-open").fire("click");
   h.node("model-search").value = "configured-model"; await h.node("model-search").fire("input");
   assert.equal(h.node("model-options").children.length, 1);
@@ -1079,6 +1132,7 @@ test("settings navigation and searchable models select a profile without startin
 
 test("a profile picker closes across projects and historical task views remain immutable", async () => {
   const h = harness({handle: shellHandle}); await flush();
+  await h.chooseExecution();
   h.type("Alpha draft"); await h.node("model-open").fire("click");
   const previous = h.node("model-options").children[1];
   await h.clickProject("beta");

@@ -19,8 +19,8 @@ class FakePhoneTransport:
         self.send_error = False
         self.ack_error = False
 
-    async def local(self, path, payload):
-        response = await self.client.post(path, json=payload)
+    async def local(self, path, payload, headers):
+        response = await self.client.post(path, json=payload, headers=headers)
         if response.status_code != 200:
             raise GatewayError("Synthetic local policy failure.")
         if path.endswith("/ack") and self.ack_error:
@@ -32,7 +32,7 @@ class FakePhoneTransport:
         path = urlsplit(request.full_url).path
         self.calls.append((path.rsplit("/", 1)[-1], payload, timeout))
         if request.full_url.startswith("http://127.0.0.1"):
-            return from_thread.run(self.local, path, payload)
+            return from_thread.run(self.local, path, payload, dict(request.header_items()))
         if path.endswith("getMe"):
             result = {"id": BOT, "is_bot": True}
         elif path.endswith("getUpdates"):

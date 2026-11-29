@@ -8,7 +8,14 @@ from test_phone_control import BOT, OWNER, action_data, phone_app
 from test_team_config import team_configuration
 
 from local_agent_workbench.db import DatabaseError
-from local_agent_workbench.engine import ConfigurationError, WorkbenchConfig
+from local_agent_workbench.engine import (
+    ConfigurationError,
+    EventCreate,
+    JobState,
+    JobUpdate,
+    WorkbenchConfig,
+)
+from local_agent_workbench.local_access import gateway_headers
 from local_agent_workbench.phone_policy import PhonePolicy
 
 
@@ -63,10 +70,42 @@ def test_phone_configuration_requires_explicit_safe_project_scope(version, proje
 @pytest.mark.anyio
 @pytest.mark.parametrize("owner", [None, True, "123456", OWNER + 1])
 async def test_bridge_rejects_missing_or_coerced_owner_identity(tmp_path, owner):
-    async with phone_app(tmp_path) as (_, client):
+    async with phone_app(tmp_path) as (h, client):
+        headers = gateway_headers(h.api.state.runtime.root)
         identity = {"bot_id": BOT, "owner_id": owner}
-        assert (await client.post("/api/phone/connect", json=identity)).status_code == 403
-        assert (await client.post("/api/phone/next", json=identity)).status_code == 409
+        assert (
+            await client.post("/api/phone/connect", json=identity, headers=headers)
+        ).status_code == 403
+        assert (
+            await client.post("/api/phone/next", json=identity, headers=headers)
+        ).status_code == 409
+
+
+@pytest.mark.anyio
+async def test_task_classification_can_tighten_phone_projection(tmp_path):
+    async with phone_app(tmp_path) as (h, client):
+        for sensitivity in ("public", "restricted"):
+            response = await client.post(
+                "/api/jobs",
+                json={
+                    "project_id": "sample-project",
+                    "request": f"{sensitivity} fixture",
+                    "intent": {"action": "execute", "sensitivity": sensitivity},
+                },
+            )
+            assert response.status_code == 201, response.text
+            job = h.api.state.job_repository.get(response.json()["id"])
+            h.api.state.job_repository.update(JobUpdate(job.id, JobState.BLOCKED, job.runtime))
+            h.api.state.event_repository.append(EventCreate(job.id, "test.blocked", {}))
+        hidden = h.service.task_alias(job.id)
+        route = "/api/control?project_id=sample-project"
+        assert (await client.get(route)).json()["total"] == 2
+        remote = await client.get(route, headers=gateway_headers(h.api.state.runtime.root))
+        assert remote.json()["total"] == 1
+        await h.send("/start")
+        menu = h.drain()
+        await h.send(data="project:1", message=menu[-1])
+        assert all(hidden not in repr(packet) for packet in h.drain())
 
 
 @pytest.mark.anyio

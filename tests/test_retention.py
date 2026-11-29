@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from test_worktree import git, initialize_repository, write_config
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.app import create_app
 from local_agent_workbench.engine import JobState, JobUpdate
@@ -34,7 +35,7 @@ async def scenario(tmp_path: Path, *, decision: str = "rejected", days: int = 7)
         api.state.approval_service._clock = lambda: NOW
         api.state.approval_workflow_repository._approvals.clock = lambda: NOW
         api.state.retention_service._clock = lambda: NOW
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             created = await client.post(
@@ -179,7 +180,7 @@ async def test_restart_and_config_change_do_not_dispose_or_rewrite_deadline(tmp_
     restarted = create_app({"AGENT_WORKBENCH_HOME": str(context.runtime)})
     async with restarted.router.lifespan_context(restarted):
         restarted.state.retention_service._clock = lambda: NOW + timedelta(days=2)
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=restarted), base_url="http://localhost"
         ) as client:
             response = await client.get(RETENTION_URL)
@@ -283,7 +284,7 @@ async def test_retention_endpoints_require_local_host_client_and_origin(
         transport = httpx.ASGITransport(
             app=context.api, client=("192.0.2.1" if foreign == "client" else "127.0.0.1", 5000)
         )
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=transport,
             base_url="http://foreign.example" if foreign == "host" else "http://localhost",
         ) as client:

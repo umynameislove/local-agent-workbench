@@ -6,6 +6,7 @@ from pathlib import Path
 import httpx
 import pytest
 from test_workspace import stored_job, workspace
+from workbench_client import WorkbenchClient
 
 from local_agent_workbench.db import JobRepository, JobRepositoryError, ProjectRepository
 from local_agent_workbench.engine import JobCreate, JobRuntime, JobState, ProjectConfig
@@ -66,7 +67,7 @@ async def test_control_empty_scope_removed_scope_and_loopback_boundary(tmp_path:
         for headers in ({"Origin": "https://foreign.invalid"}, {"Host": "foreign.invalid"}):
             result = await client.get("/api/control?project_id=alpha", headers=headers)
             assert result.status_code == 403
-        async with httpx.AsyncClient(
+        async with WorkbenchClient(
             transport=httpx.ASGITransport(app=api, client=("192.0.2.8", 1234)),
             base_url="http://localhost",
         ) as remote:
@@ -75,7 +76,7 @@ async def test_control_empty_scope_removed_scope_and_loopback_boundary(tmp_path:
 
 @pytest.mark.anyio
 async def test_control_database_errors_do_not_leak_details(tmp_path: Path, monkeypatch) -> None:
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise JobRepositoryError("private database path and credential")
 
     async with workspace(tmp_path) as (_, client):

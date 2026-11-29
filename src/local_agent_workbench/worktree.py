@@ -21,6 +21,9 @@ from .db import (
     JobRepository,
     JobRepositoryError,
     JobValidationError,
+    ProjectNotFoundError,
+    ProjectRepository,
+    ProjectRepositoryError,
 )
 from .engine import (
     EventCreate,
@@ -31,6 +34,7 @@ from .engine import (
     ProcessRunnerError,
     run_process,
 )
+from .project_policy import Operation, PolicyError, project_snapshot, require_operation
 from .write_boundary import WriteBoundary, WriteBoundaryError
 
 _WORKTREE_EVENT_TYPE = "job.worktree.created"
@@ -151,6 +155,7 @@ class WorktreeManager:
         if not isinstance(worktrees_root, Path) or not worktrees_root.is_absolute():
             raise TypeError("Worktree storage must be an absolute Path.")
         self._jobs = jobs
+        self._projects = ProjectRepository(jobs.database)
         self._events = events
         self._transitions = transitions
         self._worktrees_root = worktrees_root
@@ -325,6 +330,7 @@ class WorktreeManager:
     async def _create_locked(self, job_id: str) -> WorktreeBlock:
         job = self._load_job(job_id)
         contract = self._contract(job)
+        self._allow_creation(job)
         storage = self._resolve_directory(
             self._worktrees_root,
             unavailable="Worktree storage is unavailable.",
@@ -346,6 +352,7 @@ class WorktreeManager:
         if await self._artifact_exists(project, target, contract.branch):
             return await self._recover_existing(job, contract, project, target)
         head_before, status_before = await self._repository_state(project)
+        self._allow_creation(job)
         created = await self._git(
             (
                 "-c",
@@ -377,6 +384,7 @@ class WorktreeManager:
         try:
             resolved_target = await self._verify_worktree(project, target, contract)
             head_after, status_after = await self._repository_state(project)
+            self._allow_creation(job)
             if head_after != head_before or status_after != status_before:
                 raise WorktreeConflictError(
                     "Project working tree changed during worktree creation."
@@ -386,6 +394,21 @@ class WorktreeManager:
             if not await self._rollback(project, target, contract.branch):
                 raise WorktreeUnavailableError("Worktree state requires attention.") from None
             raise
+
+    def _allow_creation(self, job: JobRecord) -> None:
+        try:
+            project = self._projects.get(job.project_id)
+            require_operation(project.permission_mode, Operation.WRITE)
+        except (PolicyError, ProjectNotFoundError):
+            raise WorktreeConflictError(
+                "Current project policy prohibits worktree creation."
+            ) from None
+        except ProjectRepositoryError:
+            raise WorktreeUnavailableError("Project policy is unavailable.") from None
+        current = project_snapshot(project)
+        frozen = job.request_snapshot["project"]
+        if any(current[field] != value for field, value in frozen.items() if field in current):
+            raise WorktreeConflictError("Project policy changed before worktree creation.")
 
     def _load_job(self, job_id: str) -> JobRecord:
         try:

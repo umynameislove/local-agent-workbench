@@ -12,6 +12,7 @@ from test_workspace_control import claim, control_app
 
 from local_agent_workbench.db import EventRepository
 from local_agent_workbench.engine import JobState, WorkbenchConfig
+from local_agent_workbench.local_access import gateway_headers
 from local_agent_workbench.phone_control import PhoneControl
 from local_agent_workbench.phone_notifications import PhoneNotifications
 
@@ -255,25 +256,32 @@ async def test_simultaneous_identical_replies_cannot_prepare_two_confirmations(t
 
 @pytest.mark.anyio
 async def test_phone_bridge_is_disabled_by_default_and_rejects_foreign_origins(tmp_path):
-    async with control_app(tmp_path) as (_, client):
+    async with control_app(tmp_path) as (api, client):
+        headers = gateway_headers(api.state.runtime.root)
         assert (
-            await client.post("/api/phone/connect", json={"bot_id": BOT, "owner_id": OWNER})
+            await client.post(
+                "/api/phone/connect", json={"bot_id": BOT, "owner_id": OWNER}, headers=headers
+            )
         ).status_code == 403
         assert (
             await client.post(
                 "/api/phone/connect",
                 json={"bot_id": BOT, "owner_id": OWNER},
-                headers={"Origin": "https://foreign.invalid"},
+                headers={**headers, "Origin": "https://foreign.invalid"},
             )
         ).status_code == 403
     async with phone_app(tmp_path / "second") as (h, client):
-        connect = await client.post("/api/phone/connect", json={"bot_id": BOT, "owner_id": OWNER})
+        headers = gateway_headers(h.api.state.runtime.root)
+        connect = await client.post(
+            "/api/phone/connect", json={"bot_id": BOT, "owner_id": OWNER}, headers=headers
+        )
         assert connect.status_code == 200
         assert "account_slot" not in connect.text and "token" not in connect.text
         assert (
             await client.post(
                 "/api/phone/updates",
                 json={"bot_id": BOT, "update": h.update("/start"), "extra": True},
+                headers=headers,
             )
         ).status_code == 422
 
