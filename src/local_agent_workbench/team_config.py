@@ -15,6 +15,8 @@ _KINDS = {"codex", "claude", "local", "openrouter"}
 _ROLES = {"lead", "reader", "implementer", "reviewer", "local_assistant", "advice"}
 _TOOLS = {"native_workspace", "document.search", "document.read"}
 _CAPABILITIES = {"plan", "tools", "files", "streaming", "structured_output"}
+_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_LOCAL_ENDPOINT = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})\Z")
 
 
 class TeamConfigError(ValueError):
@@ -88,6 +90,7 @@ class Connection:
     enabled: bool = False
     account_slot: str | None = None
     credential_ref: str | None = None
+    endpoint: str | None = None
 
     @classmethod
     def from_dict(cls, value: object) -> Connection:
@@ -113,7 +116,14 @@ class Connection:
             ref is not None and kind != "openrouter"
         ):
             raise TeamConfigError("Connection credential type does not match its source.")
-        return cls(identity, kind, _bool(data.get("enabled", False)), slot, ref)
+        endpoint = data.get("endpoint")
+        if endpoint is not None:
+            match = _LOCAL_ENDPOINT.fullmatch(endpoint) if isinstance(endpoint, str) else None
+            if kind != "local" or match is None or int(match[1]) > 65535:
+                raise TeamConfigError(
+                    "Local inference requires an explicit loopback HTTP endpoint."
+                )
+        return cls(identity, kind, _bool(data.get("enabled", False)), slot, ref, endpoint)
 
 
 @dataclass(frozen=True)
@@ -123,6 +133,8 @@ class Model:
     model: str | None = None
     verified: bool = False
     capabilities: tuple[str, ...] = ()
+    artifact_digest: str | None = None
+    context_tokens: int | None = None
 
     @classmethod
     def from_dict(cls, value: object) -> Model:
@@ -131,12 +143,20 @@ class Model:
         if set(capabilities) - _CAPABILITIES:
             raise TeamConfigError("Model capability is unsupported.")
         model = data.get("model")
+        digest = data.get("artifact_digest")
+        context_tokens = data.get("context_tokens")
+        if digest is not None and (
+            not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None
+        ):
+            raise TeamConfigError("Model digest must be the full local SHA-256.")
         return cls(
             _id(data["id"]),
             _id(data["connection_id"]),
             None if model is None else _id(model),
             _bool(data.get("verified", False)),
             capabilities,
+            digest,
+            None if context_tokens is None else _integer(context_tokens, 1048576),
         )
 
 
@@ -150,6 +170,7 @@ class AgentProfile:
     document_paths: tuple[str, ...] = ()
     max_steps: int | None = None
     max_output_tokens: int | None = None
+    thinking: bool | None = None
 
     @classmethod
     def from_dict(cls, value: object) -> AgentProfile:
@@ -176,6 +197,7 @@ class AgentProfile:
             None
             if data.get("max_output_tokens") is None
             else _integer(data["max_output_tokens"], 131072),
+            None if data.get("thinking") is None else _bool(data["thinking"]),
         )
 
 
@@ -189,6 +211,7 @@ class ProjectTeam:
     paid_api_enabled: bool = False
     max_active: int = 1
     per_task_cap_usd: float = 0.1
+    fallback_agent_ids: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, value: object) -> ProjectTeam:
@@ -204,6 +227,9 @@ class ProjectTeam:
                 raise TeamConfigError("Team Lead must belong to its project team.")
         if data.get("mode") == "auto" and lead is None:
             raise TeamConfigError("An automatic team requires a Lead.")
+        fallbacks = _ids(data.get("fallback_agent_ids", []))
+        if set(fallbacks) - set(agents) or lead in fallbacks:
+            raise TeamConfigError("Fallbacks must be distinct approved team members.")
         return cls(
             _id(data["project_id"]),
             agents,
@@ -213,11 +239,16 @@ class ProjectTeam:
             _bool(data.get("paid_api_enabled", False)),
             _integer(data.get("max_active", 1), 32),
             _money(data.get("per_task_cap_usd", 0.1)),
+            fallbacks,
         )
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
         result["agent_ids"] = list(self.agent_ids)
+        if self.fallback_agent_ids:
+            result["fallback_agent_ids"] = list(self.fallback_agent_ids)
+        else:
+            result.pop("fallback_agent_ids")
         return result
 
 
@@ -233,6 +264,7 @@ class AgentSystem:
     max_heavy_local: int = 1
     monthly_cap_usd: float = 5.0
     execution_timeout_seconds: int = 300
+    max_local_waiting: int = 16
 
     @classmethod
     def from_dict(cls, value: object) -> AgentSystem:
@@ -259,6 +291,7 @@ class AgentSystem:
             _integer(data.get("max_heavy_local", 1), 1),
             _money(data.get("monthly_cap_usd", 5.0)),
             _integer(data.get("execution_timeout_seconds", 300), 3600),
+            _integer(data.get("max_local_waiting", 16), 128),
         )
         system._validate_references()
         return system
@@ -271,6 +304,10 @@ class AgentSystem:
                 raise TeamConfigError("Model connection does not exist.")
             if connections[model.connection_id].kind == "openrouter" and model.model is None:
                 raise TeamConfigError("An API model requires an exact model identity.")
+            if (model.artifact_digest is not None or model.context_tokens is not None) and (
+                connections[model.connection_id].kind != "local"
+            ):
+                raise TeamConfigError("Artifact and context settings are for local models only.")
         for agent in self.agents:
             if agent.model_id not in models:
                 raise TeamConfigError("Agent model does not exist.")
@@ -280,6 +317,8 @@ class AgentSystem:
                 raise TeamConfigError("API models cannot inherit a native harness.")
             if agent.role == "local_assistant" and connection.kind != "local":
                 raise TeamConfigError("Local assistant must use a local connection.")
+            if agent.thinking is not None and connection.kind != "local":
+                raise TeamConfigError("Thinking is configurable only for local profiles.")
         for team in self.teams:
             self.validate_team(team)
 
@@ -332,13 +371,25 @@ class AgentSystem:
             raise TeamConfigError("Paid API use is disabled for this project.")
         import json
 
+        profile_data, model_data, connection_data = (
+            asdict(profile),
+            asdict(model),
+            asdict(connection),
+        )
+        if profile_data["thinking"] is None:
+            profile_data.pop("thinking")
+        for field in ("artifact_digest", "context_tokens"):
+            if model_data[field] is None:
+                model_data.pop(field)
+        if connection_data["endpoint"] is None:
+            connection_data.pop("endpoint")
         return json.loads(
             json.dumps(
                 {
                     "team": team.to_dict(),
-                    "profile": asdict(profile),
-                    "model": asdict(model),
-                    "connection": asdict(connection),
+                    "profile": profile_data,
+                    "model": model_data,
+                    "connection": connection_data,
                 }
             )
         )
