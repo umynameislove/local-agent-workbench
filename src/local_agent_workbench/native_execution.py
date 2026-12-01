@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ from .engine import (
     ProviderCapability,
     ProviderHealth,
     ProviderHealthState,
+    RuntimeEvent,
     RuntimeEventKind,
 )
 from .native_store import (
@@ -33,7 +35,9 @@ from .runtime_routing import RuntimeObservations, runtime_ready, stable_local_pr
 from .team_config import AgentSystem, TeamConfigError
 from .team_store import TeamRepository, TeamStoreError, encode
 from .work_order import worker_request
-from .worktree import WorktreeManager, worktree_identity
+from .worktree import WorktreeError, WorktreeManager, worktree_identity
+
+_LOG = logging.getLogger(__name__)
 
 _LOCAL_BLOCKED = frozenset(
     {
@@ -51,7 +55,7 @@ _LOCAL_BLOCKED = frozenset(
 
 
 class NativeExecutionService:
-    """Own one durable native writer without automatic restart or account reassignment."""
+    """Dispatch and supervise scoped, leased worker attempts."""
 
     def __init__(
         self,
@@ -71,8 +75,8 @@ class NativeExecutionService:
         self._factory = adapter_factory or self._adapter
         self._owner = uuid4().hex
         self._tasks: dict[str, asyncio.Task] = {}
-        self.observations = observations or RuntimeObservations()
-        self._local_pump: asyncio.Task | None = None
+        self.observations = observations or RuntimeObservations(attempts.cooldown)
+        self._queue_pump: asyncio.Task | None = None
         self._closing = False
 
     @staticmethod
@@ -101,29 +105,23 @@ class NativeExecutionService:
             "job_id": job.id,
             "enabled": self.system.native_execution_enabled,
             "authorization_hash": self.authorization_hash(job),
-            "attempt": self.attempts.queued(job.id)
-            if attempt is None and job.runtime is JobRuntime.LOCAL
-            else None
-            if attempt is None
-            else attempt.public(),
+            "attempt": self.attempts.queued(job.id) if attempt is None else attempt.public(),
             "needs_worktree": self.needs_worktree(binding),
             "supervised_here": job.id in self._tasks and not self._tasks[job.id].done(),
             "requires_reconciliation": bool(
-                attempt
-                and attempt.held
-                and (
-                    attempt.phase == "reconcile"
-                    or attempt.owner != self._owner
-                    or job.id not in self._tasks
-                    or self._tasks[job.id].done()
-                )
+                attempt and attempt.needs_reconciliation(self.attempts.clock())
             ),
         }
         return result
 
     async def start(self, job_id: str, payload: object) -> dict[str, object]:
         job = self._job(job_id)
-        if not isinstance(payload, Mapping) or set(payload) != {"authorization_hash"}:
+        if (
+            not isinstance(payload, Mapping)
+            or "authorization_hash" not in payload
+            or payload.keys() - {"authorization_hash", "queue"}
+            or type(payload.get("queue", False)) is not bool
+        ):
             raise TeamConfigError("Native start requires the current authorization hash.")
         if payload["authorization_hash"] != self.authorization_hash(job):
             raise NativeConflictError("Native authorization changed. Reload before starting.")
@@ -131,9 +129,14 @@ class NativeExecutionService:
             return self.read(job_id)
         if not self.system.native_execution_enabled:
             raise NativeConflictError("Native execution is disabled in local configuration.")
+        queued = (
+            payload.get("queue", False)
+            or job.runtime is JobRuntime.LOCAL
+            or "graph_id" in job.request_snapshot
+        )
         with self.attempts._connection() as connection:
             try:
-                binding = self.teams.authorize(connection, job)
+                binding = self.teams.authorize(connection, job, require_ready=not queued)
             except TeamConfigError as error:
                 raise NativeConflictError(
                     "The assigned project agent no longer has execution authority."
@@ -142,19 +145,25 @@ class NativeExecutionService:
         order = job.request_snapshot.get("work_order")
         if job.runtime is JobRuntime.CODEX and order is not None and not order["write_paths"]:
             raise NativeConflictError("A Codex work order requires an approved write scope.")
-        if job.runtime is JobRuntime.LOCAL:
-            self.attempts.enqueue_local(job, self.teams)
-            self.recover_queue()
-            return self.read(job.id)
         identity = {}
         if self.needs_worktree(binding):
             path = await self.worktrees.verify_bound(job)
             identity = worktree_identity(path)
             if identity is None:
                 raise NativeConflictError("Native execution requires an isolated linked worktree.")
-        attempt, admitted = self.attempts.claim(job, self.teams, self._owner, identity)
+        if queued:
+            self.attempts.enqueue(job, self.teams, identity)
+            self.recover_queue()
+            return self.read(job.id)
+        try:
+            attempt, admitted = self.attempts.claim(job, self.teams, self._owner, identity)
+        except NativeConflictError:
+            if self.attempts.queued(job.id) is not None:
+                return self.read(job.id)
+            raise
         if admitted:
             self._launch(attempt, job)
+            self.recover_queue()
         return self.read(job_id)
 
     @staticmethod
@@ -177,19 +186,33 @@ class NativeExecutionService:
         if (
             not self._closing
             and self.system.native_execution_enabled
-            and (self._local_pump is None or self._local_pump.done())
-            and self.attempts.has_local_waiting()
+            and (self._queue_pump is None or self._queue_pump.done())
+            and self.attempts.has_work()
         ):
-            self._local_pump = asyncio.create_task(self._dispatch_local())
+            self._queue_pump = asyncio.create_task(self._dispatch_queue())
 
-    async def _dispatch_local(self) -> None:
-        while not self._closing and self.attempts.has_local_waiting():
-            claim = self.attempts.claim_local(self.teams, self._owner)
-            if claim is None:
-                await asyncio.sleep(0.2)
-                continue
-            attempt, job = claim
-            await asyncio.shield(self._launch(attempt, job))
+    async def _dispatch_queue(self) -> None:
+        while not self._closing:
+            try:
+                if not self.attempts.has_work():
+                    return
+                claim = self.attempts.reserve_next(self.teams, self._owner)
+                if claim is not None:
+                    lease, job = claim
+                    try:
+                        if lease.worktree_identity:
+                            path = await self.worktrees.verify_bound(job)
+                            if worktree_identity(path) != lease.worktree_identity:
+                                raise NativeConflictError("Queued worktree identity changed.")
+                        attempt = self.attempts.grant(lease, job, self.teams)
+                    except (NativeConflictError, TeamStoreError, TeamConfigError, WorktreeError):
+                        self.attempts.reject(lease)
+                    else:
+                        self._launch(attempt, job)
+                    continue
+            except NativeStoreError:
+                _LOG.warning("Could not read or update scheduler state. Will check again.")
+            await asyncio.sleep(0.2)
 
     def _build_adapter(self, binding: dict):
         source, model, profile = binding["connection"], binding["model"], binding["profile"]
@@ -321,7 +344,9 @@ class NativeExecutionService:
             raise NativeConflictError("Native inference directory is unavailable.")
         return folder
 
-    async def _consume(self, attempt: NativeAttempt, job, adapter) -> tuple[str, str | None]:
+    async def _consume(
+        self, attempt: NativeAttempt, job, adapter
+    ) -> tuple[RuntimeEvent, str | None]:
         self.attempts.check(attempt, self.teams)
         if job.runtime is not JobRuntime.LOCAL and await adapter.check_compatibility() is not True:
             self.observations.record(
@@ -358,8 +383,7 @@ class NativeExecutionService:
         )
         if session.job_id != job.id or session.runtime is not attempt.runtime:
             raise NativeConflictError("Native session identity is invalid.")
-        self.attempts.check(attempt, self.teams)
-        self.attempts.bind(attempt, session.session_id)
+        self.attempts.bind(attempt, session.session_id, self.teams)
         final_event, failure = None, None
         sequence = 0
         async for event in adapter.stream(session):
@@ -378,12 +402,12 @@ class NativeExecutionService:
             or adapter.outcome(job.id) != final_event.payload["status"]
         ):
             raise NativeConflictError("Native termination is not confirmed.")
-        self.attempts.append(attempt, final_event, self.teams)
-        return final_event.payload["status"], failure
+        return final_event, failure
 
     async def _run(self, attempt: NativeAttempt, job) -> None:
         adapter = None
         consumption = None
+        completion = None
         outcome = "failed"
         stopped = False
         failure = None
@@ -402,16 +426,24 @@ class NativeExecutionService:
 
                 adapter.install_start_guard(guard)
             consumption = asyncio.create_task(self._consume(attempt, job, adapter))
-            deadline = asyncio.get_running_loop().time() + self.system.execution_timeout_seconds
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.system.execution_timeout_seconds
+            heartbeat_interval = self.attempts.lease_ms / 3000
+            heartbeat = loop.time() + heartbeat_interval
             while not consumption.done():
                 await asyncio.wait({consumption}, timeout=0.05)
                 if consumption.done():
                     break
-                self.attempts.check(attempt, self.teams)
-                if asyncio.get_running_loop().time() >= deadline:
+                now = loop.time()
+                if now >= deadline:
                     raise NativeConflictError("Native execution exceeded its time limit.")
-            outcome, failure = await consumption
-            stopped = adapter.stopped(job.id)
+                if now >= heartbeat:
+                    self.attempts.renew(attempt, self.teams)
+                    heartbeat = now + heartbeat_interval
+                else:
+                    self.attempts.check(attempt, self.teams)
+            completion, failure = await consumption
+            outcome = completion.payload["status"]
         except asyncio.CancelledError:
             outcome = "cancelled"
         except Exception:
@@ -432,6 +464,15 @@ class NativeExecutionService:
             try:
                 if stopped:
                     metrics = adapter.metrics(job.id) if isinstance(adapter, OllamaAdapter) else {}
+                    outcome = self.attempts.finish(
+                        attempt,
+                        outcome,
+                        blocked=failure in _LOCAL_BLOCKED,
+                        metrics=metrics,
+                        completion=completion,
+                        teams=self.teams,
+                        rate_limited=failure == "codex_rate_limited",
+                    )
                     if outcome == "completed":
                         provider_details = {
                             key: metrics[key]
@@ -452,29 +493,12 @@ class NativeExecutionService:
                             ProviderHealth(ProviderHealthState.AVAILABLE, datetime.now(UTC)),
                             provider_details,
                         )
-                    elif failure in _LOCAL_BLOCKED:
+                    elif failure in _LOCAL_BLOCKED or failure == "codex_auth_unavailable":
                         self.observations.record(
                             attempt.authorization,
                             ProviderHealth(ProviderHealthState.UNAVAILABLE, datetime.now(UTC)),
                             {"code": failure},
                         )
-                    elif failure in {"codex_rate_limited", "codex_auth_unavailable"}:
-                        state = (
-                            ProviderHealthState.RATE_LIMITED
-                            if failure == "codex_rate_limited"
-                            else ProviderHealthState.UNAVAILABLE
-                        )
-                        self.observations.record(
-                            attempt.authorization,
-                            ProviderHealth(state, datetime.now(UTC)),
-                            {"code": failure},
-                        )
-                    self.attempts.finish(
-                        attempt,
-                        outcome,
-                        blocked=failure in _LOCAL_BLOCKED,
-                        metrics=metrics,
-                    )
                 else:
                     self.attempts.quarantine(attempt)
             except (NativeStoreError, TeamStoreError, ValueError):
@@ -492,9 +516,9 @@ class NativeExecutionService:
 
     async def close(self) -> None:
         self._closing = True
-        if self._local_pump is not None:
-            self._local_pump.cancel()
-            await asyncio.gather(self._local_pump, return_exceptions=True)
+        if self._queue_pump is not None:
+            self._queue_pump.cancel()
+            await asyncio.gather(self._queue_pump, return_exceptions=True)
         tasks = tuple(self._tasks.values())
         for task in tasks:
             if not task.done():

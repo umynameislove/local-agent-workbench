@@ -97,7 +97,7 @@ class _Turn:
     process: asyncio.subprocess.Process | None = None
     claimed: bool = False
     cancel_requested: bool = False
-    spawned: asyncio.Future[None] | None = None
+    spawned: asyncio.Future[bool] | None = None
     completion: RuntimeEvent | None = None
     stopped: bool = False
 
@@ -344,11 +344,13 @@ class NativeCliAdapter:
     async def _await_spawn(self, turn: _Turn) -> None:
         assert turn.spawned is not None
         try:
-            await asyncio.wait_for(asyncio.shield(turn.spawned), self._session_timeout)
+            started = await asyncio.wait_for(asyncio.shield(turn.spawned), self._session_timeout)
         except TimeoutError:
             turn.cancel_requested = True
             await self._stop(turn)
             raise AdapterError(f"{self.provider_name} process did not start in time.") from None
+        if not started:
+            raise AdapterError(f"{self.provider_name} process could not be started.")
 
     async def _await_session(self, state: _SessionState, turn: _Turn) -> AdapterSession:
         deadline = asyncio.get_running_loop().time() + self._session_timeout
@@ -404,7 +406,7 @@ class NativeCliAdapter:
                 raise
             turn.process = process
             if turn.spawned is not None and not turn.spawned.done():
-                turn.spawned.set_result(None)
+                turn.spawned.set_result(True)
             self._guard()
             assert process.stdin is not None
             process.stdin.write(prompt.encode("utf-8"))
@@ -459,10 +461,6 @@ class NativeCliAdapter:
                 await self._terminate(turn.process)
             raise
         except (OSError, UnicodeError, ValueError, self._protocol_error, AdapterError):
-            if turn.spawned is not None and not turn.spawned.done():
-                turn.spawned.set_exception(
-                    AdapterError(f"{self.provider_name} process could not be started.")
-                )
             self._publish(
                 turn,
                 turn.translator.error(
@@ -485,9 +483,7 @@ class NativeCliAdapter:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(stderr_task, 1.0)
             if turn.spawned is not None and not turn.spawned.done():
-                turn.spawned.set_exception(
-                    AdapterError(f"{self.provider_name} process could not be started.")
-                )
+                turn.spawned.set_result(False)
             if turn.completion is not None:
                 if not turn.stopped:
                     turn.completion = replace(turn.completion, payload={"status": "failed"})

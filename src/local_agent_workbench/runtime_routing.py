@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -87,8 +87,9 @@ class RouteRequest:
 class RuntimeObservations:
     """Keep recent observations per exact model connection and account binding."""
 
-    def __init__(self) -> None:
+    def __init__(self, cooldown: Callable[[dict], dict | None] | None = None) -> None:
         self._values: dict[str, tuple[ProviderHealth, dict]] = {}
+        self._cooldown = cooldown
 
     @staticmethod
     def _key(binding: dict) -> str:
@@ -98,6 +99,8 @@ class RuntimeObservations:
         self._values[self._key(binding)] = (health, detail)
 
     def read(self, binding: dict) -> dict:
+        if self._cooldown is not None and (cooldown := self._cooldown(binding)) is not None:
+            return cooldown
         value = self._values.get(self._key(binding))
         if value is None:
             return {

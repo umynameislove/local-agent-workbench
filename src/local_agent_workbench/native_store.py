@@ -1,14 +1,31 @@
 from __future__ import annotations
 
 import json
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import uuid4
 
 from .db import DatabaseError, EventRepository, JobRecord, JobRepository, _Repository
-from .engine import EventCreate, JobRuntime, JobState, JobUpdate, validate_job_transition
+from .engine import (
+    EventCreate,
+    JobRuntime,
+    JobState,
+    JobUpdate,
+    RuntimeEvent,
+    RuntimeEventKind,
+    validate_job_transition,
+)
 from .logging_setup import redact
 from .team_store import TeamConflictError, TeamRepository, TeamStoreError, encode
+
+READY_TICKET = """NOT EXISTS (
+    SELECT 1 FROM task_links l JOIN jobs p ON p.id=l.related_id
+    WHERE l.job_id=q.job_id AND l.kind='dependency' AND p.state!='completed'
+)"""
+DEFAULT_LEASE_MS = 15_000
+ACCOUNT_COOLDOWN_MS = 60_000
 
 
 class NativeStoreError(DatabaseError):
@@ -34,6 +51,14 @@ class NativeAttempt:
     session_id: str | None
     outcome: str | None
     runtime: JobRuntime = JobRuntime.CODEX
+    generation: int = 0
+    lease_until_ms: int | None = None
+    acknowledged_at_ms: int | None = None
+
+    def needs_reconciliation(self, now: int) -> bool:
+        return self.held and (
+            self.phase == "reconcile" or self.lease_until_ms is None or self.lease_until_ms <= now
+        )
 
     def public(self) -> dict[str, object]:
         return {
@@ -44,12 +69,28 @@ class NativeAttempt:
             "outcome": self.outcome,
             "runtime": self.runtime.value,
             "mode": "local" if self.runtime is JobRuntime.LOCAL else "subscription",
+            "generation": self.generation,
+            "dispatch_acknowledged": self.acknowledged_at_ms is not None,
         }
+
+
+@dataclass(frozen=True)
+class QueueLease:
+    job_id: str
+    attempt_id: str
+    owner: str
+    generation: int
+    worktree_identity: dict
 
 
 class NativeAttemptRepository(_Repository):
     error_type = NativeStoreError
     storage_name = "Native execution"
+
+    def __init__(self, database, *, clock: Callable[[], int] | None = None):
+        super().__init__(database)
+        self.clock = clock or (lambda: time.time_ns() // 1_000_000)
+        self.lease_ms = DEFAULT_LEASE_MS
 
     @staticmethod
     def _record(row) -> NativeAttempt:
@@ -68,6 +109,9 @@ class NativeAttemptRepository(_Repository):
                 row["session_id"],
                 row["outcome"],
                 JobRuntime(row["runtime"]),
+                row["generation"],
+                row["lease_until_ms"],
+                row["acknowledged_at_ms"],
             )
         except (TypeError, ValueError, KeyError) as error:
             raise NativeStoreError("Stored native attempt is invalid.") from error
@@ -113,6 +157,10 @@ class NativeAttemptRepository(_Repository):
             existing = self._get(connection, expected.id)
             if existing is not None:
                 return existing, False
+            if connection.execute(
+                "SELECT 1 FROM execution_queue WHERE job_id=?", (expected.id,)
+            ).fetchone():
+                raise NativeConflictError("Task already has an execution ticket.")
             row = JobRepository._select_by_id(connection, expected.id)
             if row is None or (job := JobRepository._to_record(row)) != expected:
                 raise NativeConflictError("Job changed before native admission.")
@@ -122,25 +170,47 @@ class NativeAttemptRepository(_Repository):
             }:
                 raise NativeConflictError("Only a queued native CLI job may start here.")
             authorization = teams.authorize(connection, job)
-            if connection.execute(
-                "SELECT 1 FROM native_attempts WHERE held=1 AND runtime IN ('codex','claude')"
-            ).fetchone():
-                raise NativeConflictError(
-                    "The native execution lane is occupied or needs reconciliation."
-                )
-            if not self._capacity(connection, job, teams, authorization):
-                raise NativeConflictError("Project or application execution capacity is occupied.")
-            return self._admit(connection, job, owner, authorization, worktree_identity), True
+            now = self.clock()
+            if not self._capacity(connection, job, teams, authorization, now):
+                raise NativeConflictError("Execution capacity is occupied or needs reconciliation.")
+            return self._admit(
+                connection, job, owner, authorization, worktree_identity, now=now
+            ), True
 
     @staticmethod
-    def _capacity(connection, job: JobRecord, teams: TeamRepository, authorization: dict) -> bool:
-        total, project = connection.execute(
-            """SELECT count(*), count(CASE WHEN j.project_id = ? THEN 1 END)
-               FROM native_attempts a JOIN jobs j ON j.id = a.job_id WHERE a.held=1""",
-            (job.project_id,),
+    def _capacity(
+        connection, job: JobRecord, teams: TeamRepository, authorization: dict, now: int
+    ) -> bool:
+        account = authorization["connection"]["account_slot"] or "local"
+        total, project, slot, writer = connection.execute(
+            """WITH holds AS (
+                SELECT j.project_id,a.runtime,a.account_slot,a.worktree_path
+                FROM native_attempts a JOIN jobs j ON j.id=a.job_id WHERE a.held=1
+                UNION ALL
+                SELECT j.project_id,q.runtime,q.account_slot,q.worktree_path
+                FROM execution_queue q JOIN jobs j ON j.id=q.job_id
+                WHERE q.status='waiting' AND q.owner IS NOT NULL AND q.lease_until_ms>?
+            )
+            SELECT count(*),count(CASE WHEN project_id=? THEN 1 END),
+                   count(CASE WHEN runtime=? AND account_slot=? THEN 1 END),
+                   count(CASE WHEN worktree_path!='' AND worktree_path=? THEN 1 END)
+            FROM holds""",
+            (now, job.project_id, job.runtime.value, account, job.worktree_path or ""),
         ).fetchone()
+        if (
+            total >= teams.system.max_active_agents
+            or project >= authorization["team"]["max_active"]
+            or slot
+            or writer
+        ):
+            return False
         return (
-            total < teams.system.max_active_agents and project < authorization["team"]["max_active"]
+            connection.execute(
+                """SELECT 1 FROM account_cooldowns
+                WHERE runtime=? AND account_slot=? AND retry_after_ms>?""",
+                (job.runtime.value, account, now),
+            ).fetchone()
+            is None
         )
 
     def _admit(
@@ -151,14 +221,17 @@ class NativeAttemptRepository(_Repository):
         authorization: dict,
         identity: dict,
         *,
+        now: int,
         attempt_id: str | None = None,
+        generation: int = 1,
         wait_ms: int | None = None,
     ) -> NativeAttempt:
         attempt_id = attempt_id or f"attempt-{uuid4().hex}"
         connection.execute(
             """INSERT INTO native_attempts
-            (id,job_id,owner,account_slot,worktree_path,worktree_identity,authorization,phase,held,runtime)
-            VALUES (?,?,?,?,?,?,?,'admitted',1,?)""",
+            (id,job_id,owner,account_slot,worktree_path,worktree_identity,authorization,
+                phase,held,runtime,generation,lease_until_ms)
+            VALUES (?,?,?,?,?,?,?,'admitted',1,?,?,?)""",
             (
                 attempt_id,
                 job.id,
@@ -168,137 +241,277 @@ class NativeAttemptRepository(_Repository):
                 encode(identity),
                 encode(authorization),
                 job.runtime.value,
+                generation,
+                now + self.lease_ms,
             ),
         )
         self._transition(connection, job, JobState.RUNNING)
-        payload = {"attempt_id": attempt_id}
+        payload = {"attempt_id": attempt_id, "generation": generation}
         if wait_ms is not None:
             payload["queue_wait_ms"] = wait_ms
         self._event(connection, job.id, "native.admitted", payload, f"{attempt_id}:admitted")
+        self._event(
+            connection,
+            job.id,
+            "native.dispatch.granted",
+            {"attempt_id": attempt_id, "generation": generation},
+            f"{attempt_id}:granted",
+        )
         return self._get(connection, job.id)
 
     def queued(self, job_id: str) -> dict | None:
         with self._connection() as connection:
             row = connection.execute(
-                """SELECT *, (SELECT count(*) FROM local_queue q
-                    WHERE q.status='waiting' AND q.ticket <= mine.ticket) AS position
-                    FROM local_queue mine WHERE job_id=? AND status != 'claimed'""",
+                f"""SELECT *, (SELECT count(*) FROM execution_queue q
+                    WHERE q.status='waiting' AND q.owner IS NULL AND q.ticket <= mine.ticket
+                    AND (q.runtime='local')=(mine.runtime='local')
+                    AND {READY_TICKET}) AS position
+                    FROM execution_queue mine WHERE job_id=? AND status != 'claimed'""",
                 (job_id,),
             ).fetchone()
             if row is None:
                 return None
             status = row["status"]
+            job = JobRepository._to_record(JobRepository._select_by_id(connection, job_id))
+            waiting = status == "waiting"
+            dependencies = waiting and JobRepository.dependency_status(connection, job) != "ready"
             return {
                 "attempt_id": row["attempt_id"],
                 "job_id": job_id,
-                "phase": "queued" if status == "waiting" else "settled",
+                "phase": "queued" if waiting else "settled",
                 "cancel_requested": status == "cancelled",
-                "outcome": None if status == "waiting" else status,
-                "runtime": "local",
-                "mode": "local",
-                "queue_position": row["position"] if status == "waiting" else None,
+                "outcome": None if waiting else status,
+                "runtime": row["runtime"],
+                "mode": "local" if row["runtime"] == "local" else "subscription",
+                "queue_position": (
+                    row["position"]
+                    if waiting and not dependencies and row["owner"] is None
+                    else None
+                ),
+                "wait_reason": "dependencies" if dependencies else None,
+                "generation": row["generation"],
             }
 
-    def enqueue_local(self, expected: JobRecord, teams: TeamRepository) -> None:
+    def enqueue(self, expected: JobRecord, teams: TeamRepository, identity: dict) -> None:
         with self._write_connection() as connection:
-            if connection.execute(
-                "SELECT 1 FROM local_queue WHERE job_id=?", (expected.id,)
-            ).fetchone():
+            if (
+                connection.execute(
+                    "SELECT 1 FROM execution_queue WHERE job_id=?", (expected.id,)
+                ).fetchone()
+                or self._get(connection, expected.id) is not None
+            ):
                 return
             job = JobRepository._to_record(JobRepository._select_by_id(connection, expected.id))
-            if (
-                job != expected
-                or job.state is not JobState.QUEUED
-                or job.runtime is not JobRuntime.LOCAL
-            ):
-                raise NativeConflictError("Only the current queued local task may enter the FIFO.")
-            teams.authorize(connection, job)
-            count = connection.execute(
-                "SELECT count(*) FROM local_queue WHERE status='waiting'"
-            ).fetchone()[0]
+            if job != expected or job.state is not JobState.QUEUED:
+                raise NativeConflictError("Only the current queued task may enter the scheduler.")
+            binding = teams.authorize(connection, job, require_ready=False)
+            dependencies = JobRepository.dependency_status(connection, job)
+            reason = "operator_start"
+            if dependencies == "blocked":
+                reason = "dependency_failed"
+            elif dependencies == "ready" and job.runtime is JobRuntime.LOCAL:
+                count = connection.execute(
+                    f"""SELECT count(*) FROM execution_queue q
+                        WHERE q.status='waiting' AND q.owner IS NULL
+                        AND q.runtime='local' AND {READY_TICKET}"""
+                ).fetchone()[0]
+                if count >= teams.system.max_local_waiting:
+                    reason = "queue_capacity"
             attempt_id = f"attempt-{uuid4().hex}"
-            status = "blocked" if count >= teams.system.max_local_waiting else "waiting"
+            status = "waiting" if reason == "operator_start" else "blocked"
             connection.execute(
-                "INSERT INTO local_queue(job_id,attempt_id,status) VALUES (?,?,?)",
-                (job.id, attempt_id, status),
+                """INSERT INTO execution_queue
+                    (job_id,attempt_id,status,runtime,worktree_identity,account_slot,worktree_path)
+                    VALUES (?,?,?,?,?,?,?)""",
+                (
+                    job.id,
+                    attempt_id,
+                    status,
+                    job.runtime.value,
+                    encode(identity),
+                    binding["connection"]["account_slot"] or "local",
+                    job.worktree_path or "",
+                ),
             )
             if status == "blocked":
                 self._transition(connection, job, JobState.BLOCKED)
             self._event(
                 connection,
                 job.id,
-                f"local.queue.{status}",
-                {
-                    "attempt_id": attempt_id,
-                    "reason": "queue_capacity" if status == "blocked" else "operator_start",
-                },
-                f"{attempt_id}:local-queue",
+                self._queue_event(job.runtime, status),
+                {"attempt_id": attempt_id, "reason": reason},
+                f"{attempt_id}:queue",
             )
 
-    def has_local_waiting(self) -> bool:
+    @staticmethod
+    def _queue_event(runtime: JobRuntime, state: str) -> str:
+        prefix = "local" if runtime is JobRuntime.LOCAL else "native"
+        return f"{prefix}.queue.{state}"
+
+    def has_work(self) -> bool:
         with self._connection() as connection:
             return (
                 connection.execute(
-                    "SELECT 1 FROM local_queue WHERE status='waiting' LIMIT 1"
+                    """SELECT 1 FROM execution_queue WHERE status='waiting'
+                    UNION ALL SELECT 1 FROM native_attempts
+                        WHERE held=1 AND phase!='reconcile' LIMIT 1"""
                 ).fetchone()
                 is not None
             )
 
-    def claim_local(
+    def reserve_next(
         self, teams: TeamRepository, owner: str
-    ) -> tuple[NativeAttempt, JobRecord] | None:
+    ) -> tuple[QueueLease, JobRecord] | None:
         with self._write_connection() as connection:
-            if connection.execute(
-                "SELECT 1 FROM native_attempts WHERE held=1 AND runtime='local'"
-            ).fetchone():
-                return None
+            now = self.clock()
+            self._recover(connection, now)
             candidates = connection.execute(
-                "SELECT * FROM local_queue WHERE status='waiting' ORDER BY ticket"
+                """SELECT * FROM execution_queue
+                    WHERE status='waiting' AND owner IS NULL ORDER BY ticket"""
             ).fetchall()
             for row in candidates:
                 job = JobRepository._to_record(
                     JobRepository._select_by_id(connection, row["job_id"])
                 )
+                if job.project_id not in teams.project_ids:
+                    continue
+                reason = None
                 try:
-                    authorization = teams.authorize(connection, job)
-                    if job.runtime is not JobRuntime.LOCAL or job.state is not JobState.QUEUED:
-                        raise TeamConflictError("The queued job no longer admits local execution.")
+                    authorization = teams.authorize(connection, job, require_ready=False)
+                    if job.runtime != row["runtime"] or job.state is not JobState.QUEUED:
+                        raise TeamConflictError("The queued job no longer admits execution.")
                 except (TeamStoreError, ValueError):
+                    reason = "authority_changed"
+                else:
+                    dependencies = JobRepository.dependency_status(connection, job)
+                    if dependencies == "waiting":
+                        continue
+                    if dependencies == "blocked":
+                        reason = "dependency_failed"
+                if reason is not None:
                     connection.execute(
-                        "UPDATE local_queue SET status='blocked' WHERE ticket=?", (row["ticket"],)
+                        "UPDATE execution_queue SET status='blocked' WHERE ticket=?",
+                        (row["ticket"],),
                     )
                     if job.state is JobState.QUEUED:
                         self._transition(connection, job, JobState.BLOCKED)
                     self._event(
                         connection,
                         job.id,
-                        "local.queue.blocked",
-                        {"attempt_id": row["attempt_id"], "reason": "authority_changed"},
+                        self._queue_event(job.runtime, "blocked"),
+                        {"attempt_id": row["attempt_id"], "reason": reason},
                         f"{row['attempt_id']}:blocked",
                     )
                     continue
-                if not self._capacity(connection, job, teams, authorization):
-                    return None
-                wait = datetime.now(UTC) - datetime.fromisoformat(row["enqueued_at"])
-                attempt = self._admit(
-                    connection,
-                    job,
+                if not self._capacity(connection, job, teams, authorization, now):
+                    continue
+                lease = QueueLease(
+                    job.id,
+                    row["attempt_id"],
                     owner,
-                    authorization,
-                    {},
-                    attempt_id=row["attempt_id"],
-                    wait_ms=max(0, int(wait.total_seconds() * 1000)),
+                    row["generation"] + 1,
+                    json.loads(row["worktree_identity"]),
                 )
                 connection.execute(
-                    "UPDATE local_queue SET status='claimed' WHERE ticket=?", (row["ticket"],)
+                    """UPDATE execution_queue
+                        SET owner=?,generation=?,lease_until_ms=? WHERE ticket=?""",
+                    (owner, lease.generation, now + self.lease_ms, row["ticket"]),
                 )
-                return attempt, job
+                self._event(
+                    connection,
+                    job.id,
+                    "native.reserved",
+                    {"attempt_id": lease.attempt_id, "generation": lease.generation},
+                    f"{lease.attempt_id}:reserved",
+                )
+                return lease, job
             return None
+
+    @staticmethod
+    def _select_lease(connection, lease: QueueLease, now: int):
+        return connection.execute(
+            """SELECT * FROM execution_queue WHERE job_id=? AND attempt_id=? AND owner=?
+                AND generation=? AND status='waiting' AND lease_until_ms>?""",
+            (lease.job_id, lease.attempt_id, lease.owner, lease.generation, now),
+        ).fetchone()
+
+    def grant(self, lease: QueueLease, expected: JobRecord, teams: TeamRepository) -> NativeAttempt:
+        with self._write_connection() as connection:
+            now = self.clock()
+            ticket = self._select_lease(connection, lease, now)
+            if ticket is None:
+                raise NativeConflictError("Execution reservation is no longer current.")
+            job = JobRepository._to_record(JobRepository._select_by_id(connection, lease.job_id))
+            if job != expected or job.state is not JobState.QUEUED:
+                raise NativeConflictError("Task changed before dispatch.")
+            authorization = teams.authorize(connection, job)
+            connection.execute(
+                "UPDATE execution_queue SET status='claimed' WHERE ticket=?", (ticket["ticket"],)
+            )
+            wait = datetime.now(UTC) - datetime.fromisoformat(ticket["enqueued_at"])
+            return self._admit(
+                connection,
+                job,
+                lease.owner,
+                authorization,
+                lease.worktree_identity,
+                now=now,
+                attempt_id=lease.attempt_id,
+                generation=lease.generation,
+                wait_ms=max(0, int(wait.total_seconds() * 1000)),
+            )
+
+    def reject(self, lease: QueueLease) -> None:
+        with self._write_connection() as connection:
+            if self._select_lease(connection, lease, self.clock()) is None:
+                return
+            job = JobRepository._to_record(JobRepository._select_by_id(connection, lease.job_id))
+            connection.execute(
+                "UPDATE execution_queue SET status='blocked' WHERE job_id=?", (job.id,)
+            )
+            if job.state is JobState.QUEUED:
+                self._transition(connection, job, JobState.BLOCKED)
+            self._event(
+                connection,
+                job.id,
+                self._queue_event(job.runtime, "blocked"),
+                {"attempt_id": lease.attempt_id, "reason": "dispatch_scope_changed"},
+                f"{lease.attempt_id}:blocked",
+            )
+
+    def recover(self) -> None:
+        with self._write_connection() as connection:
+            self._recover(connection, self.clock())
+
+    def _recover(self, connection, now: int) -> None:
+        for row in connection.execute(
+            """SELECT * FROM execution_queue
+                WHERE status='waiting' AND owner IS NOT NULL AND lease_until_ms<=?""",
+            (now,),
+        ).fetchall():
+            connection.execute(
+                """UPDATE execution_queue SET owner=NULL,lease_until_ms=NULL,attempt_id=?
+                    WHERE ticket=?""",
+                (f"attempt-{uuid4().hex}", row["ticket"]),
+            )
+            self._event(
+                connection,
+                row["job_id"],
+                "native.reservation.expired",
+                {"attempt_id": row["attempt_id"], "generation": row["generation"]},
+                f"{row['attempt_id']}:expired",
+            )
+        for row in connection.execute(
+            """SELECT * FROM native_attempts WHERE held=1 AND phase!='reconcile'
+                AND (lease_until_ms IS NULL OR lease_until_ms<=?)""",
+            (now,),
+        ).fetchall():
+            self._quarantine(connection, self._record(row))
 
     def cancel_queued(self, job_id: str, attempt_id: str) -> bool:
         with self._write_connection() as connection:
             row = connection.execute(
-                "SELECT * FROM local_queue WHERE job_id=?", (job_id,)
+                "SELECT * FROM execution_queue WHERE job_id=?", (job_id,)
             ).fetchone()
             if row is None or row["status"] == "claimed":
                 return False
@@ -308,12 +521,12 @@ class NativeAttemptRepository(_Repository):
                 job = JobRepository._to_record(JobRepository._select_by_id(connection, job_id))
                 self._transition(connection, job, JobState.CANCELLED)
                 connection.execute(
-                    "UPDATE local_queue SET status='cancelled' WHERE job_id=?", (job_id,)
+                    "UPDATE execution_queue SET status='cancelled' WHERE job_id=?", (job_id,)
                 )
                 self._event(
                     connection,
                     job_id,
-                    "local.queue.cancelled",
+                    self._queue_event(job.runtime, "cancelled"),
                     {"attempt_id": attempt_id},
                     f"{attempt_id}:cancelled",
                 )
@@ -339,11 +552,19 @@ class NativeAttemptRepository(_Repository):
             raise NativeConflictError("Native execution authority was revoked.") from error
         return current
 
-    def bind(self, attempt: NativeAttempt, session_id: str) -> None:
+    def renew(self, attempt: NativeAttempt, teams: TeamRepository) -> None:
+        with self._write_connection() as connection:
+            current = self._check(connection, attempt, teams)
+            expires = max(current.lease_until_ms, self.clock() + self.lease_ms)
+            connection.execute(
+                "UPDATE native_attempts SET lease_until_ms=? WHERE id=?", (expires, attempt.id)
+            )
+
+    def bind(self, attempt: NativeAttempt, session_id: str, teams: TeamRepository) -> None:
         if not isinstance(session_id, str) or not session_id or len(session_id) > 256:
             raise NativeConflictError("Native session identity is invalid.")
         with self._write_connection() as connection:
-            current = self._owned(connection, attempt)
+            current = self._check(connection, attempt, teams)
             if current.session_id not in {None, session_id}:
                 raise NativeConflictError("Native session identity changed.")
             connection.execute(
@@ -357,24 +578,52 @@ class NativeAttemptRepository(_Repository):
                 {"attempt_id": attempt.id},
                 f"{attempt.id}:session",
             )
+            # CLI session IDs come from the validated CLI stream. Ollama's ID is local.
+            if current.runtime is not JobRuntime.LOCAL:
+                self._acknowledge(connection, current)
 
-    def append(self, attempt: NativeAttempt, event, teams: TeamRepository | None = None) -> None:
+    def _acknowledge(self, connection, attempt: NativeAttempt) -> None:
+        if attempt.acknowledged_at_ms is not None:
+            return
+        connection.execute(
+            "UPDATE native_attempts SET acknowledged_at_ms=? WHERE id=?",
+            (self.clock(), attempt.id),
+        )
+        self._event(
+            connection,
+            attempt.job_id,
+            "native.dispatch.acknowledged",
+            {"attempt_id": attempt.id, "generation": attempt.generation},
+            f"{attempt.id}:ack",
+        )
+
+    def append(self, attempt: NativeAttempt, event: RuntimeEvent, teams: TeamRepository) -> None:
+        if event.kind is RuntimeEventKind.COMPLETION:
+            raise NativeConflictError("Native completion requires atomic settlement.")
+        with self._write_connection() as connection:
+            current = self._check(connection, attempt, teams)
+            self._runtime_event(connection, current, event)
+            if current.runtime is JobRuntime.LOCAL and event.kind in {
+                RuntimeEventKind.TEXT,
+                RuntimeEventKind.USAGE,
+                RuntimeEventKind.TOOL,
+            }:
+                self._acknowledge(connection, current)
+
+    def _runtime_event(self, connection, attempt: NativeAttempt, event: RuntimeEvent) -> None:
         if event.job_id != attempt.job_id or event.runtime is not attempt.runtime:
             raise NativeConflictError("Native event belongs to another attempt.")
-        with self._write_connection() as connection:
-            if teams is None:
-                self._owned(connection, attempt)
-            else:
-                self._check(connection, attempt, teams)
-            payload = redact(event.payload)
-            payload.update(attempt_id=attempt.id, runtime=event.runtime.value)
-            self._event(
-                connection,
-                attempt.job_id,
-                f"runtime.{event.kind.value}",
-                payload,
-                f"{attempt.id}:event:{event.sequence}",
-            )
+        payload = redact(event.payload)
+        payload.update(
+            attempt_id=attempt.id, runtime=event.runtime.value, generation=attempt.generation
+        )
+        self._event(
+            connection,
+            attempt.job_id,
+            f"runtime.{event.kind.value}",
+            payload,
+            f"{attempt.id}:event:{event.sequence}",
+        )
 
     def cancel(
         self, job_id: str, attempt_id: str, *, actor: str | None = None, channel: str = "local"
@@ -410,7 +659,10 @@ class NativeAttemptRepository(_Repository):
         *,
         blocked: bool = False,
         metrics: dict | None = None,
-    ) -> None:
+        completion: RuntimeEvent | None = None,
+        teams: TeamRepository | None = None,
+        rate_limited: bool = False,
+    ) -> str:
         target = {
             "completed": JobState.VERIFYING,
             "failed": JobState.FAILED,
@@ -422,6 +674,19 @@ class NativeAttemptRepository(_Repository):
             current = self._owned(connection, attempt)
             if current.cancel_requested:
                 outcome, target = "cancelled", JobState.CANCELLED
+                completion, metrics = None, None
+            if completion is not None:
+                if (
+                    teams is None
+                    or completion.kind is not RuntimeEventKind.COMPLETION
+                    or completion.payload["status"] != outcome
+                    or current.session_id is None
+                ):
+                    raise NativeConflictError("Native completion does not match its settlement.")
+                self._check(connection, current, teams)
+                self._runtime_event(connection, current, completion)
+                if current.runtime is JobRuntime.LOCAL and outcome == "completed":
+                    self._acknowledge(connection, current)
             job = JobRepository._to_record(JobRepository._select_by_id(connection, attempt.job_id))
             order = job.request_snapshot.get("work_order")
             writes = (
@@ -449,28 +714,64 @@ class NativeAttemptRepository(_Repository):
                 self._event(
                     connection, job.id, "runtime.metrics", redact(metrics), f"{attempt.id}:metrics"
                 )
+            if rate_limited and current.runtime in {JobRuntime.CODEX, JobRuntime.CLAUDE}:
+                now = self.clock()
+                connection.execute(
+                    """INSERT INTO account_cooldowns VALUES (?,?,?,?)
+                    ON CONFLICT(runtime,account_slot) DO UPDATE SET
+                        observed_at_ms=excluded.observed_at_ms,retry_after_ms=excluded.retry_after_ms
+                    WHERE account_cooldowns.retry_after_ms < excluded.retry_after_ms""",
+                    (current.runtime.value, current.account_slot, now, now + ACCOUNT_COOLDOWN_MS),
+                )
+            return outcome
+
+    def cooldown(self, binding: dict) -> dict | None:
+        source = binding["connection"]
+        if source["kind"] not in {"codex", "claude"}:
+            return None
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT observed_at_ms,retry_after_ms FROM account_cooldowns
+                    WHERE runtime=? AND account_slot=? AND retry_after_ms>?""",
+                (source["kind"], source["account_slot"], self.clock()),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "state": "rate_limited",
+            "observed_at": datetime.fromtimestamp(row["observed_at_ms"] / 1000, UTC).isoformat(),
+            "retry_after": datetime.fromtimestamp(row["retry_after_ms"] / 1000, UTC).isoformat(),
+            "reset_at": None,
+            "quota_remaining": None,
+        }
 
     def quarantine(self, attempt: NativeAttempt) -> None:
         with self._write_connection() as connection:
-            self._owned(connection, attempt)
-            connection.execute(
-                "UPDATE native_attempts SET phase='reconcile' WHERE id=?", (attempt.id,)
-            )
-            self._event(
-                connection,
-                attempt.job_id,
-                "native.reconciliation.required",
-                {"attempt_id": attempt.id},
-                f"{attempt.id}:reconcile",
-            )
+            self._quarantine(connection, self._owned(connection, attempt, quarantine=True))
 
-    def _owned(self, connection, attempt: NativeAttempt) -> NativeAttempt:
+    def _quarantine(self, connection, attempt: NativeAttempt) -> None:
+        if attempt.phase == "reconcile":
+            return
+        connection.execute("UPDATE native_attempts SET phase='reconcile' WHERE id=?", (attempt.id,))
+        self._event(
+            connection,
+            attempt.job_id,
+            "native.reconciliation.required",
+            {"attempt_id": attempt.id, "generation": attempt.generation},
+            f"{attempt.id}:reconcile",
+        )
+
+    def _owned(
+        self, connection, attempt: NativeAttempt, *, quarantine: bool = False
+    ) -> NativeAttempt:
         current = self._get(connection, attempt.job_id)
         if (
             current is None
             or current.id != attempt.id
             or current.owner != attempt.owner
+            or current.generation != attempt.generation
             or not current.held
+            or (not quarantine and current.needs_reconciliation(self.clock()))
         ):
             raise NativeConflictError("Native attempt ownership is unavailable.")
         return current

@@ -11,6 +11,7 @@ from test_planner import planner_item
 from test_workspace_control import claim
 
 from local_agent_workbench.engine import EventCreate, JobCreate, JobState, JobUpdate, Sensitivity
+from local_agent_workbench.native_store import NativeConflictError
 from local_agent_workbench.phone_notifications import PhoneNotifications
 from local_agent_workbench.phone_policy import PhonePolicy
 from local_agent_workbench.phone_store import PhoneError
@@ -133,8 +134,10 @@ async def test_uncertain_delivery_is_never_retried_and_rate_limit_is_shared(tmp_
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("already_settled", [False, True])
 async def test_reconciliation_notice_targets_current_attempt_and_is_suppressed_after_settlement(
     tmp_path,
+    already_settled,
 ):
     async with phone_app(tmp_path, notifications=True, quiet_start="00:00", quiet_end="00:00") as (
         h,
@@ -142,12 +145,22 @@ async def test_reconciliation_notice_targets_current_attempt_and_is_suppressed_a
     ):
         attempt = claim(h.api)
         attempts = h.api.state.native_attempt_repository
+        if already_settled:
+            h.api.state.event_repository.append(
+                EventCreate(
+                    attempt.job_id, "native.reconciliation.required", {"attempt_id": attempt.id}
+                )
+            )
+            attempts.finish(attempt, "cancelled")
+            assert h.drain() == []
+            return
         attempts.quarantine(attempt)
         assert len(h.drain()) == 1
         with h.service.store._write_connection() as c:
             c.execute("UPDATE phone_cursors SET event_id=0")
         assert h.drain() == []
-        attempts.finish(attempt, "cancelled")
+        with pytest.raises(NativeConflictError):
+            attempts.finish(attempt, "cancelled")
         assert h.drain() == []
 
 

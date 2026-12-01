@@ -170,7 +170,8 @@ def create_app(
             database, system, frozenset(project.id for project in app.state.projects)
         )
         app.state.team_repository.seed()
-        observations = RuntimeObservations()
+        app.state.native_attempt_repository = NativeAttemptRepository(database)
+        observations = RuntimeObservations(app.state.native_attempt_repository.cooldown)
         app.state.job_submission_service = JobSubmissionService(
             app.state.project_repository,
             app.state.job_repository,
@@ -224,7 +225,6 @@ def create_app(
             app.state.atomic_transition_service,
             runtime.worktrees,
         )
-        app.state.native_attempt_repository = NativeAttemptRepository(database)
         app.state.native_execution_service = NativeExecutionService(
             app.state.job_repository,
             app.state.project_repository,
@@ -556,6 +556,7 @@ def create_app(
     async def create_job(
         request: Request,
         payload: Annotated[object, Body()],
+        idempotency_key: Annotated[str | None, Header()] = None,
     ) -> dict[str, object]:
         scope = _supplied_scope(request)
         if scope is not None and (
@@ -564,7 +565,7 @@ def create_app(
             raise HTTPException(404, "Project does not exist in this scope.")
         service: JobSubmissionService = request.app.state.job_submission_service
         try:
-            job = await service.submit(payload)
+            job = await service.submit(payload, idempotency_key)
         except JobSubmissionValidationError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         except JobSubmissionNotFoundError as error:
@@ -582,6 +583,37 @@ def create_app(
             "runtime": job.runtime.value,
             "state": job.state.value,
         }
+
+    @api.post("/api/projects/{project_id}/task-graphs", status_code=201)
+    async def create_task_graph(
+        request: Request,
+        project_id: str,
+        payload: Annotated[object, Body()],
+        idempotency_key: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        _project(request, project_id)
+        try:
+            return await request.app.state.job_submission_service.submit_graph(
+                project_id, payload, idempotency_key
+            )
+        except JobSubmissionValidationError as error:
+            raise HTTPException(422, str(error)) from None
+        except JobSubmissionNotFoundError as error:
+            raise HTTPException(404, str(error)) from None
+        except JobSubmissionConflictError as error:
+            raise HTTPException(409, str(error)) from None
+        except JobSubmissionUnavailableError as error:
+            raise HTTPException(503, str(error)) from None
+
+    @api.get("/api/projects/{project_id}/task-graphs/{graph_id}")
+    def read_task_graph(request: Request, project_id: str, graph_id: str) -> dict:
+        _project(request, project_id)
+        try:
+            return request.app.state.job_submission_service.read_graph(project_id, graph_id)
+        except JobSubmissionNotFoundError as error:
+            raise HTTPException(404, str(error)) from None
+        except JobRepositoryError:
+            raise HTTPException(503, "Task graph is unavailable.") from None
 
     @api.post("/api/projects/{project_id}/intent")
     async def preview_intent(request: Request, project_id: str, payload: Annotated[object, Body()]):
@@ -601,7 +633,12 @@ def create_app(
         _project(request, project_id)
         job = _project_job(request, project_id, job_id)
         order = job.request_snapshot.get("work_order")
-        return {"project_id": project_id, "job_id": job_id, "work_order": order}
+        links = {
+            field: job.request_snapshot[field]
+            for field in ("graph_id", "parent_job_id", "supersedes_job_id")
+            if field in job.request_snapshot
+        }
+        return {"project_id": project_id, "job_id": job_id, "work_order": order, **links}
 
     @api.get("/api/projects/{project_id}/planner")
     def read_planner(request: Request, project_id: str) -> dict:

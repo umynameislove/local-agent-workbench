@@ -78,7 +78,11 @@ def test_version_two_database_upgrades_without_losing_projects(tmp_path: Path) -
         objects = connection.execute(
             "SELECT type, name FROM sqlite_master WHERE name LIKE 'jobs%' ORDER BY name"
         ).fetchall()
-    assert objects == [("table", "jobs"), ("index", "jobs_project_created_idx")]
+    assert objects == [
+        ("table", "jobs"),
+        ("index", "jobs_project_created_idx"),
+        ("index", "jobs_project_identity"),
+    ]
 
 
 def test_job_round_trip_survives_restart_with_canonical_snapshot(tmp_path: Path) -> None:
