@@ -155,7 +155,8 @@ class WorkspaceControl:
                 ), runs AS (
                     SELECT a.id, a.job_id, a.authorization, a.phase, a.cancel_requested,
                         a.outcome, a.created_at, j.request, a.held AS active,
-                        NULL AS queue_position, NULL AS wait_reason
+                        NULL AS queue_position, NULL AS wait_reason, a.lease_until_ms,
+                        a.generation, a.acknowledged_at_ms IS NOT NULL AS dispatch_acknowledged
                     FROM native_attempts a JOIN jobs j ON j.id=a.job_id WHERE j.project_id=?
                     UNION ALL
                     SELECT q.attempt_id, q.job_id,
@@ -164,11 +165,13 @@ class WorkspaceControl:
                         q.status='cancelled',
                         CASE WHEN q.status='waiting' THEN NULL ELSE q.status END,
                         q.enqueued_at, j.request, q.status='waiting',
-                        CASE WHEN q.ready THEN (SELECT count(*) FROM tickets ahead
-                            WHERE ahead.ready AND ahead.ticket <= q.ticket
+                        CASE WHEN q.ready AND q.owner IS NULL THEN (
+                            SELECT count(*) FROM tickets ahead
+                            WHERE ahead.ready AND ahead.owner IS NULL AND ahead.ticket <= q.ticket
                             AND (ahead.runtime='local')=(q.runtime='local'))
                         END,
-                        CASE WHEN q.ready=0 THEN 'dependencies' END
+                        CASE WHEN q.ready=0 THEN 'dependencies' END, q.lease_until_ms,
+                        q.generation, 0
                     FROM tickets q JOIN jobs j ON j.id=q.job_id
                     WHERE j.project_id=?
                 )
@@ -179,6 +182,7 @@ class WorkspaceControl:
                 (project_id, project_id),
             ).fetchall()
         rows = []
+        now = self.state.native_attempt_repository.clock()
         for row in attempts:
             try:
                 binding = json.loads(row["authorization"])
@@ -196,11 +200,14 @@ class WorkspaceControl:
                     "role": role,
                     "runtime": runtime,
                     "model": model,
-                    "requires_reconciliation": row["phase"] in {"admitted", "running", "reconcile"}
-                    and self.state.native_execution_service.read(row["job_id"])[
-                        "requires_reconciliation"
-                    ],
+                    "requires_reconciliation": row["phase"] == "reconcile"
+                    or (
+                        row["phase"] in {"admitted", "running"}
+                        and (row["lease_until_ms"] is None or row["lease_until_ms"] <= now)
+                    ),
                     "phase": row["phase"],
+                    "generation": row["generation"],
+                    "dispatch_acknowledged": bool(row["dispatch_acknowledged"]),
                     "cancel_requested": bool(row["cancel_requested"]),
                     "outcome": row["outcome"],
                     "created_at": row["created_at"],

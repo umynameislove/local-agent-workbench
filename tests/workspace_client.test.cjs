@@ -100,7 +100,7 @@ function harness(options = {}) {
       review_current: false, server_time: "2026-01-01T00:00:00Z", approval: null});
     return response(jobs.get(id) ? {...jobs.get(id)} : {detail: "Job does not exist."}, jobs.has(id) ? 200 : 404);
   };
-  const reviewCrypto = {subtle: {digest(...args) {
+  const reviewCrypto = {randomUUID: crypto.randomUUID, subtle: {digest(...args) {
     const pending = options.digest ? options.digest(...args) : crypto.webcrypto.subtle.digest(...args);
     pendingDigests.add(pending);
     pending.then(() => pendingDigests.delete(pending), () => pendingDigests.delete(pending));
@@ -781,6 +781,47 @@ const executionFixture = (id = "A", state = "queued") => ({
   verification: {authorization_hash: "b".repeat(64), command: ["trusted-check"], status: "not_started", result_id: null},
 });
 
+test("retrying the same draft sends the original idempotency key", async () => {
+  const h = harness(); await flush(); await h.chooseExecution();
+  h.node("prompt").value = "Create once"; await h.node("prompt").fire("input");
+  let lost = true;
+  h.handle((url, init) => {
+    if (url === "/api/jobs" && init.method === "POST" && lost) {
+      lost = false;
+      return Promise.reject(new Error("response lost"));
+    }
+  });
+  await h.node("composer").fire("submit"); await h.node("composer").fire("submit");
+  const [first, retry] = writes(h);
+  assert.ok(first.init.headers["Idempotency-Key"]);
+  assert.equal(retry.init.headers["Idempotency-Key"], first.init.headers["Idempotency-Key"]);
+  assert.equal(retry.init.body, first.init.body);
+});
+
+test("refreshing an expired waiting ticket enables only a manual cancel of the current ticket", async () => {
+  const f = executionFixture();
+  f.execution.attempt = {attempt_id: "old", phase: "queued", wait_reason: "dependencies", cancel_requested: false};
+  const h = harness({jobs: [{...job("A"), state: "queued", worktree_ready: true}]});
+  h.handle((url, init) => {
+    if (url.endsWith("/workflow")) return h.response(structuredClone(f));
+    if (init.method === "POST") {
+      if (JSON.parse(init.body).attempt_id === "old") {
+        f.execution.attempt = {attempt_id: "current", phase: "queued", cancel_requested: false};
+        return h.response({detail: "Ticket expired"}, 409);
+      }
+      f.execution.attempt = {attempt_id: "current", phase: "settled", cancel_requested: true};
+      return h.response({job_id: "A"});
+    }
+  });
+  await flush(); await h.clickTask("A");
+  assert.match(h.node("execution-message").textContent, /Waiting for prerequisites/);
+  await h.node("execution-cancel").fire("click");
+  assert.equal(writes(h).length, 1);
+  assert.equal(h.node("execution-cancel").disabled, false);
+  await h.node("execution-cancel").fire("click");
+  assert.deepEqual(writes(h).map((call) => JSON.parse(call.init.body).attempt_id), ["old", "current"]);
+});
+
 test("project agent selection is frozen in submission and never inferred from a runtime preference", async () => {
   const h = harness({handle: (url) => url === "/api/projects/alpha/agents"
     ? {ok: true, status: 200, json: async () => ({project_id: "alpha", agents: [{id: "coder", runtime: "codex", role: "implementer", model: "configured"}]})} : undefined});
@@ -810,6 +851,7 @@ for (const [kind, state, observed] of [["start", "queued", true], ["verify", "ve
     await h.node(`execution-${kind}`).fire("click"); await flush();
     await h.node("execution-reload").fire("click"); await h.node(`execution-${kind}`).fire("click");
     assert.equal(writes(h).length, 1);
+    if (kind === "start") assert.equal(decisionBody(h).queue, true);
     assert.equal(h.node(`execution-${kind}`).disabled, true);
   });
 }

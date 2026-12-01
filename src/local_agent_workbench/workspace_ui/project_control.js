@@ -155,7 +155,7 @@ window.WorkbenchProjectControl = ({request, onSelect, onSaved, onOpen = () => {}
       };
       for (const row of value.attention) add(ui["attention-list"], row, row.state.replaceAll("_", " "));
       for (const row of value.attempts) add(ui["attempt-list"], row,
-        `${row.profile_id} / ${row.model || row.runtime} · ${row.cancel_requested ? "Cancellation requested · " : ""}${row.requires_reconciliation ? "Reconciliation needed · " : ""}${row.outcome || row.phase}${Number.isSafeInteger(row.queue_position) ? ` ${row.queue_position}` : ""} · ${new Date(row.last_event_at).toLocaleTimeString()}`);
+        `${row.profile_id} / ${row.model || row.runtime} · ${row.cancel_requested ? "Cancellation requested · " : ""}${row.requires_reconciliation ? "Reconciliation needed · " : ""}${row.wait_reason === "dependencies" ? "Waiting for prerequisites" : row.outcome || row.phase}${Number.isSafeInteger(row.queue_position) ? ` ${row.queue_position}` : ""} · ${new Date(row.last_event_at).toLocaleTimeString()}`);
       if (!value.attention.length) ui["attention-list"].append(element("p", "No recorded tasks need attention.", "subtle"));
       if (!value.attempts.length) ui["attempt-list"].append(element("p", "No native attempts recorded.", "subtle"));
       ui["attempt-status"].textContent = `${value.attempt_total} recorded runs. Updated ${new Date(value.observed_at).toLocaleTimeString()}.${value.attempts_truncated || value.attention_truncated ? " Latest 50 shown." : ""}`;

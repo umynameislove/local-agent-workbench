@@ -267,7 +267,8 @@ window.WorkbenchExecution = ({request, onChange}) => {
     let message = "Read task workflow state before starting an action.";
     if (data) message = `Native execution ${native.enabled ? "enabled" : "disabled by local configuration"}. Verification: ${check.status.replaceAll("_", " ")}.`;
     if (attempt) message += ` Attempt ${attempt.attempt_id}: ${attempt.phase}${attempt.outcome ? `, ${attempt.outcome}` : ""}.`;
-    if (Number.isSafeInteger(attempt?.queue_position)) message += ` Local queue position ${attempt.queue_position}.`;
+    if (attempt?.wait_reason === "dependencies") message += " Waiting for prerequisites.";
+    if (Number.isSafeInteger(attempt?.queue_position)) message += ` Queue position ${attempt.queue_position}.`;
     if (check?.command.length) message += ` Check: ${JSON.stringify(check.command)}. Project reads and temporary writes.`;
     if (native?.requires_reconciliation) message = "Native termination needs operator reconciliation. No restart or account switch will be attempted.";
     if (busy.has(job?.id)) message = "Recording one action. Wait for its stored result.";
@@ -295,7 +296,7 @@ window.WorkbenchExecution = ({request, onChange}) => {
       data = value;
       const pending = held.get(selected.id), attempt = value.execution.attempt;
       if (pending && ((pending.kind === "start" && attempt)
-        || (pending.kind === "cancel" && attempt?.attempt_id === pending.id && (attempt.cancel_requested || attempt.phase === "settled"))
+        || (pending.kind === "cancel" && attempt && (attempt.attempt_id !== pending.id || attempt.cancel_requested || attempt.phase === "settled"))
         || (pending.kind === "verify" && value.verification.status !== "not_started")
         || (pending.kind === "ready" && value.job_state === "review_ready"))) held.delete(selected.id);
     } catch (failure) {
@@ -308,7 +309,7 @@ window.WorkbenchExecution = ({request, onChange}) => {
     const selected = job, version = epoch, native = data.execution, check = data.verification;
     const id = native.attempt?.attempt_id;
     const suffix = {start: "execution", cancel: "execution/cancel", verify: "verification", ready: "review-readiness"}[kind];
-    const body = kind === "start" ? {authorization_hash: native.authorization_hash}
+    const body = kind === "start" ? {authorization_hash: native.authorization_hash, queue: true}
       : kind === "cancel" ? {attempt_id: id} : kind === "verify" ? {authorization_hash: check.authorization_hash} : {};
     busy.add(selected.id); error = ""; render();
     try {
@@ -318,7 +319,7 @@ window.WorkbenchExecution = ({request, onChange}) => {
         throw new Error("Action response is unreadable. Read stored state before trying again.");
       }
     } catch (failure) {
-      held.set(selected.id, {kind: failure.status === 409 ? "conflict" : kind, id,
+      held.set(selected.id, {kind: kind !== "cancel" && failure.status === 409 ? "conflict" : kind, id,
         message: `${failure.message} This action will not be resubmitted automatically.`});
     } finally {
       busy.delete(selected.id);
@@ -480,10 +481,11 @@ window.WorkbenchExecution = ({request, onChange}) => {
   const backendContact = () => {
     ui.health.textContent = `Last backend response ${new Date().toLocaleTimeString()}${state.version ? ` · v${state.version}` : ""}`;
   };
-  const request = async (path, payload) => {
+  const request = async (path, payload, submissionKey) => {
     let response;
     try {
       const headers = payload === undefined ? {} : {"Content-Type": "application/json", "X-Workbench-Action": "1"};
+      if (submissionKey) headers["Idempotency-Key"] = submissionKey;
       if (state.project && (path === "/api/jobs" || path.startsWith("/api/jobs/") || path.startsWith("/api/approvals/"))) {
         headers["X-Workbench-Project"] = encodeURIComponent(state.project);
       }
@@ -838,10 +840,14 @@ window.WorkbenchExecution = ({request, onChange}) => {
         }
         return;
       }
-      const job = await request("/api/jobs", payload);
+      const submittedDraft = draft(), content = JSON.stringify(payload);
+      if (submittedDraft.submission?.content !== content) {
+        submittedDraft.submission = {content, key: crypto.randomUUID()};
+      }
+      const job = await request("/api/jobs", payload, submittedDraft.submission.key);
       if (!job || typeof job.id !== "string" || job.project_id !== project) throw new Error("Submission response is unreadable. Inspect task history before trying again.");
-      const submittedDraft = state.drafts.get(project);
-      if (submittedDraft && submittedDraft.text === text) {
+      delete submittedDraft.submission;
+      if (submittedDraft.text === text) {
         submittedDraft.text = ""; submittedDraft.action = "draft";
         for (const field of Object.values(assignmentFields)) submittedDraft[field] = "";
         if (state.project === project && !state.selected && ui.prompt.value === text) {
