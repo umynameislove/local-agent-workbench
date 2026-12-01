@@ -1272,6 +1272,45 @@ MIGRATIONS += (
     ),
 )
 
+MIGRATIONS += (
+    Migration(
+        version=17,
+        name="task_graph_and_submission_receipts",
+        statements=(
+            "CREATE UNIQUE INDEX jobs_project_identity ON jobs(project_id,id)",
+            """CREATE TABLE task_links (
+                project_id TEXT NOT NULL,
+                job_id TEXT NOT NULL,
+                related_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('dependency','parent','supersedes')),
+                PRIMARY KEY(job_id,kind,related_id),
+                CHECK(job_id != related_id),
+                FOREIGN KEY(project_id,job_id) REFERENCES jobs(project_id,id)
+                    DEFERRABLE INITIALLY DEFERRED,
+                FOREIGN KEY(project_id,related_id) REFERENCES jobs(project_id,id)
+                    DEFERRABLE INITIALLY DEFERRED
+            )""",
+            "CREATE INDEX task_links_related ON task_links(project_id,related_id,kind)",
+            "CREATE UNIQUE INDEX one_task_successor ON task_links(related_id) "
+            "WHERE kind='supersedes'",
+            """INSERT INTO task_links(project_id,job_id,related_id,kind)
+                SELECT DISTINCT j.project_id,j.id,p.id,'dependency'
+                FROM jobs j, json_each(j.request_snapshot, '$.work_order.depends_on') d
+                JOIN jobs p ON p.id=d.value AND p.project_id=j.project_id
+                WHERE j.id != p.id""",
+            """CREATE TABLE submission_receipts (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                operation TEXT NOT NULL CHECK(operation IN ('task','graph')),
+                key_hash TEXT NOT NULL CHECK(length(key_hash)=64),
+                request_hash TEXT NOT NULL CHECK(length(request_hash)=64),
+                task_ids TEXT NOT NULL CHECK(json_valid(task_ids)),
+                UNIQUE(project_id,operation,key_hash)
+            )""",
+        ),
+    ),
+)
+
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version
 
 
@@ -2034,11 +2073,41 @@ class JobRepository(_Repository):
         row = cls._select_by_id(connection, job.id)
         if row is None:
             raise JobRepositoryError("Job could not be created.")
+        order = job.request_snapshot.get("work_order") or {}
+        links = [(related, "dependency") for related in order.get("depends_on", ())]
+        for field, kind in (("parent_job_id", "parent"), ("supersedes_job_id", "supersedes")):
+            if related := job.request_snapshot.get(field):
+                links.append((related, kind))
+        if links:
+            connection.executemany(
+                "INSERT INTO task_links(project_id,job_id,related_id,kind) VALUES (?,?,?,?)",
+                ((job.project_id, job.id, related, kind) for related, kind in links),
+            )
         route = job.request_snapshot.get("route")
         if route is not None:
             event = EventCreate(job.id, "runtime.route", route, "initial-runtime-route")
             EventRepository._append(connection, event, *EventRepository._validate_event(event))
         return cls._to_record(row)
+
+    @staticmethod
+    def dependency_status(connection: sqlite3.Connection, job: JobRecord) -> str:
+        dependencies = (job.request_snapshot.get("work_order") or {}).get("depends_on", ())
+        if not dependencies:
+            return "ready"
+        states = [
+            JobState(row[0])
+            for row in connection.execute(
+                """SELECT p.state FROM task_links l JOIN jobs p
+                    ON p.id=l.related_id AND p.project_id=l.project_id
+                    WHERE l.project_id=? AND l.job_id=? AND l.kind='dependency'""",
+                (job.project_id, job.id),
+            )
+        ]
+        if len(states) != len(dependencies) or any(
+            state in TERMINAL_JOB_STATES and state is not JobState.COMPLETED for state in states
+        ):
+            return "blocked"
+        return "ready" if all(state is JobState.COMPLETED for state in states) else "waiting"
 
     @classmethod
     def _update(

@@ -5,7 +5,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .db import DatabaseError, JobRecord, ProjectRepository, _Repository
+from .db import DatabaseError, JobRecord, JobRepository, ProjectRepository, _Repository
 from .project_policy import PolicyError, effective_sensitivity, project_snapshot, require_runtime
 from .team_config import AgentSystem, ProjectTeam, TeamConfigError
 
@@ -144,7 +144,7 @@ class TeamRepository(_Repository):
             binding = self.system.binding(record.team, agent_id, require_available=True)
             return {"revision": record.revision, **binding}
 
-    def authorize(self, connection, job: JobRecord) -> dict:
+    def authorize(self, connection, job: JobRecord, *, require_ready: bool = True) -> dict:
         """Keep frozen authority but honor current revocation before native admission."""
         frozen = job.request_snapshot.get("agent_binding")
         if not isinstance(frozen, dict) or set(frozen) != {
@@ -203,14 +203,6 @@ class TeamRepository(_Repository):
                 )
             except PolicyError as error:
                 raise TeamConflictError(str(error)) from None
-            dependencies = order["depends_on"]
-            if dependencies:
-                placeholders = ", ".join("?" for _ in dependencies)
-                complete = connection.execute(
-                    f"SELECT count(*) FROM jobs WHERE id IN ({placeholders}) "
-                    "AND project_id = ? AND state = 'completed'",
-                    (*dependencies, job.project_id),
-                ).fetchone()[0]
-                if complete != len(dependencies):
-                    raise TeamConflictError("Work order prerequisites are not complete.")
+            if require_ready and JobRepository.dependency_status(connection, job) != "ready":
+                raise TeamConflictError("Work order prerequisites are not complete.")
         return frozen

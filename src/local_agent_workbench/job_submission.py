@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 import string
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from uuid import uuid4
 
 from .db import (
+    EventRepository,
     JobAlreadyExistsError,
     JobNotFoundError,
     JobRecord,
@@ -20,10 +24,15 @@ from .db import (
 )
 from .engine import (
     CONFIG_VERSION,
+    TERMINAL_JOB_STATES,
+    EventCreate,
     JobCreate,
     JobRuntime,
+    JobState,
+    JobUpdate,
     ProcessRunnerError,
     run_process,
+    validate_job_transition,
 )
 from .project_policy import (
     Operation,
@@ -40,10 +49,21 @@ from .work_order import RequestAction, WorkOrderSpec
 
 PROJECT_POLICY_VERSION = 1
 _ALLOWED_FIELDS = frozenset(
-    {"project_id", "request", "runtime", "model", "agent_id", "intent", "routing"}
+    {
+        "project_id",
+        "request",
+        "runtime",
+        "model",
+        "agent_id",
+        "intent",
+        "routing",
+        "supersedes_job_id",
+    }
 )
 _REQUIRED_FIELDS = frozenset({"project_id", "request"})
 _MAX_REQUEST_BYTES = 262_144
+_GRAPH_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.]{0,63}\Z")
+_IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 
 
 class JobSubmissionError(RuntimeError):
@@ -75,6 +95,7 @@ class JobSubmission:
     agent_id: str | None = None
     intent: WorkOrderSpec | None = None
     routing: RouteRequest | None = None
+    supersedes_job_id: str | None = None
 
     @classmethod
     def from_payload(cls, payload: object) -> JobSubmission:
@@ -139,7 +160,20 @@ class JobSubmission:
             raise JobSubmissionValidationError(
                 "Work order or routing fields are invalid."
             ) from None
-        return cls(project_id, request, runtime, model, agent_id, intent, routing)
+        supersedes = payload.get("supersedes_job_id")
+        if supersedes is not None and (
+            not isinstance(supersedes, str)
+            or not supersedes
+            or len(supersedes) > 192
+            or supersedes != supersedes.strip()
+            or "\0" in supersedes
+            or intent is None
+            or intent.action is not RequestAction.EXECUTE
+        ):
+            raise JobSubmissionValidationError(
+                "A revision requires an explicit work order and task."
+            )
+        return cls(project_id, request, runtime, model, agent_id, intent, routing, supersedes)
 
 
 class JobSubmissionService:
@@ -172,16 +206,47 @@ class JobSubmissionService:
         self._observations = observations or RuntimeObservations()
         self._config_version = config_version
 
-    async def submit(self, payload: object) -> JobRecord:
-        job = await self.prepare(payload)
+    async def submit(self, payload: object, key: str | None = None) -> JobRecord:
+        submission = JobSubmission.from_payload(payload)
+        receipt = self._receipt_key(payload, key)
         try:
-            return self._jobs.create(job)
+            if receipt is not None:
+                self._load_project(submission.project_id)
+                with self._jobs._connection() as connection:
+                    existing = self._replay(connection, submission.project_id, "task", receipt)
+                    if existing is not None:
+                        return self._jobs._to_record(
+                            self._jobs._select_by_id(connection, existing["id"])
+                        )
+            job = await self._prepare(submission)
+            if receipt is None and submission.supersedes_job_id is None:
+                return self._jobs.create(job)
+            with self._jobs._write_connection() as connection:
+                if receipt is not None:
+                    existing = self._replay(connection, job.project_id, "task", receipt)
+                    if existing is not None:
+                        return self._jobs._to_record(
+                            self._jobs._select_by_id(connection, existing["id"])
+                        )
+                self._supersede(connection, job)
+                stored = self._jobs._insert(connection, job, self._jobs._validate_job(job))
+                if receipt is not None:
+                    self._record_receipt(
+                        connection, job.project_id, "task", receipt, {"id": job.id}
+                    )
+                return stored
         except JobAlreadyExistsError as error:
             raise JobSubmissionConflictError("Job identity already exists.") from error
         except JobRepositoryError as error:
             raise JobSubmissionUnavailableError("Job storage is unavailable.") from error
 
-    async def _resolve(self, submission: JobSubmission, source: str) -> tuple[JobSubmission, dict]:
+    async def _resolve(
+        self,
+        submission: JobSubmission,
+        source: str,
+        pending_ids: frozenset[str] = frozenset(),
+        observed_head: str | None = None,
+    ) -> tuple[JobSubmission, dict]:
         project = self._load_project(submission.project_id)
         binding = None
         route = None
@@ -236,7 +301,7 @@ class JobSubmissionService:
                 raise JobSubmissionConflictError("Project policy prohibits this operation.")
             repo_head = None
         else:
-            repo_head = await self._read_repo_head(Path(project.root))
+            repo_head = observed_head or await self._read_repo_head(Path(project.root))
         snapshot = {
             "config_version": self._config_version,
             "model": submission.model,
@@ -269,8 +334,19 @@ class JobSubmissionService:
                             destination=connection["id"],
                         )
                 for identity in order["depends_on"]:
-                    if self._jobs.get(identity).project_id != project.id:
+                    if (
+                        identity not in pending_ids
+                        and self._jobs.get(identity).project_id != project.id
+                    ):
                         raise PolicyError("Work order dependencies must belong to this project.")
+                if submission.supersedes_job_id is not None:
+                    prior = self._jobs.get(submission.supersedes_job_id)
+                    if prior.project_id != project.id:
+                        raise PolicyError("Work order revision is unavailable in this project.")
+                    order["request_revision"] = (
+                        prior.request_snapshot.get("work_order") or {}
+                    ).get("request_revision", 1) + 1
+                    snapshot["supersedes_job_id"] = prior.id
             except JobNotFoundError:
                 raise JobSubmissionConflictError("Work order dependency is unavailable.") from None
             except JobRepositoryError:
@@ -311,18 +387,225 @@ class JobSubmissionService:
 
     async def prepare(self, payload: object, *, source: str = "local") -> JobCreate:
         """Freeze a validated submission before its explicit durable confirmation."""
-        submission = JobSubmission.from_payload(payload)
+        return await self._prepare(JobSubmission.from_payload(payload), source=source)
+
+    async def _prepare(
+        self,
+        submission: JobSubmission,
+        *,
+        source: str = "local",
+        identity: str | None = None,
+        pending_ids: frozenset[str] = frozenset(),
+        observed_head: str | None = None,
+    ) -> JobCreate:
         if submission.intent is not None and submission.intent.action is not RequestAction.EXECUTE:
             raise JobSubmissionValidationError("This request action only prepares a preview.")
-        submission, snapshot = await self._resolve(submission, source)
+        submission, snapshot = await self._resolve(submission, source, pending_ids, observed_head)
         return JobCreate(
-            id=self._id_factory(),
+            id=identity if identity is not None else self._id_factory(),
             project_id=submission.project_id,
             request=submission.request,
             request_snapshot=snapshot,
             runtime=submission.runtime,
             model=submission.model,
         )
+
+    @staticmethod
+    def _receipt_key(payload: object, key: str | None) -> tuple[str, str] | None:
+        if key is None:
+            return None
+        if not _IDEMPOTENCY_KEY.fullmatch(key):
+            raise JobSubmissionValidationError("Idempotency key is invalid.")
+        try:
+            content = encode(payload).encode()
+        except (RecursionError, TypeError, ValueError) as error:
+            raise JobSubmissionValidationError("Submission cannot be recorded.") from error
+        if len(content) > 1_048_576:
+            raise JobSubmissionValidationError("Idempotent submission is too large.")
+        return hashlib.sha256(key.encode()).hexdigest(), hashlib.sha256(content).hexdigest()
+
+    @staticmethod
+    def _replay(
+        connection, project_id: str, operation: str, receipt: tuple[str, str]
+    ) -> dict | None:
+        key_hash, request_hash = receipt
+        row = connection.execute(
+            """SELECT request_hash,task_ids FROM submission_receipts
+                WHERE project_id=? AND operation=? AND key_hash=?""",
+            (project_id, operation, key_hash),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["request_hash"] != request_hash:
+            raise JobSubmissionConflictError(
+                "The idempotency key already binds a different request."
+            )
+        return json.loads(row["task_ids"])
+
+    @staticmethod
+    def _record_receipt(
+        connection, project_id: str, operation: str, receipt: tuple[str, str], result: dict
+    ) -> None:
+        connection.execute(
+            """INSERT INTO submission_receipts
+                (id,project_id,operation,key_hash,request_hash,task_ids)
+                VALUES (?,?,?,?,?,?)""",
+            (result["id"], project_id, operation, *receipt, encode(result)),
+        )
+
+    def _supersede(self, connection, job: JobCreate) -> None:
+        prior_id = job.request_snapshot.get("supersedes_job_id")
+        if prior_id is None:
+            return
+        row = self._jobs._select_by_id(connection, prior_id)
+        if row is None or row["project_id"] != job.project_id:
+            raise JobSubmissionConflictError("Work order revision is unavailable in this project.")
+        if connection.execute(
+            "SELECT 1 FROM task_links WHERE related_id=? AND kind='supersedes'", (prior_id,)
+        ).fetchone():
+            raise JobSubmissionConflictError("A newer work order already exists for this task.")
+        prior = self._jobs._to_record(row)
+        if prior.state not in TERMINAL_JOB_STATES:
+            if prior.state not in {JobState.CREATED, JobState.QUEUED}:
+                raise JobSubmissionConflictError("Settle the active work order before revising it.")
+            validate_job_transition(prior.state, JobState.CANCELLED)
+            self._jobs._update(
+                connection,
+                JobUpdate(
+                    prior.id, JobState.CANCELLED, prior.runtime, prior.model, prior.worktree_path
+                ),
+            )
+            connection.execute(
+                "UPDATE local_queue SET status='cancelled' WHERE job_id=? AND status='waiting'",
+                (prior.id,),
+            )
+        event = EventCreate(
+            prior.id, "task.superseded", {"successor_job_id": job.id}, f"superseded:{job.id}"
+        )
+        EventRepository._append(connection, event, *EventRepository._validate_event(event))
+
+    async def submit_graph(self, project_id: str, payload: object, key: str | None) -> dict:
+        self._load_project(project_id)
+        if (
+            not isinstance(payload, dict)
+            or payload.keys() != {"tasks"}
+            or not isinstance(payload["tasks"], list)
+            or not 1 <= len(payload["tasks"]) <= 128
+        ):
+            raise JobSubmissionValidationError("Provide a graph with one to 128 tasks.")
+        receipt = self._receipt_key(payload, key)
+        if receipt is None:
+            raise JobSubmissionValidationError("Graph creation requires an idempotency key.")
+        try:
+            with self._jobs._connection() as connection:
+                existing = self._replay(connection, project_id, "graph", receipt)
+                if existing is not None:
+                    return existing
+            return await self._create_graph(project_id, payload["tasks"], receipt)
+        except JobRepositoryError as error:
+            raise JobSubmissionUnavailableError("Graph storage is unavailable.") from error
+
+    async def _create_graph(self, project_id: str, tasks: list, receipt: tuple[str, str]) -> dict:
+        project = self._load_project(project_id)
+        if project.permission_mode == "never":
+            raise JobSubmissionConflictError("Project policy prohibits this operation.")
+        if self._teams is None:
+            raise JobSubmissionConflictError("Project teams are not configured.")
+        specs = {}
+        parents = {}
+        for node in tasks:
+            if (
+                not isinstance(node, dict)
+                or not {"key", "task"} <= node.keys()
+                or node.keys() - {"key", "task", "parent"}
+                or not isinstance(node["key"], str)
+                or not _GRAPH_KEY.fullmatch(node["key"])
+                or node["key"] in specs
+                or not isinstance(node["task"], dict)
+            ):
+                raise JobSubmissionValidationError(
+                    "Graph task keys and fields must be distinct and valid."
+                )
+            alias = node["key"]
+            spec = JobSubmission.from_payload({"project_id": project_id, **node["task"]})
+            if (
+                spec.project_id != project_id
+                or spec.intent is None
+                or spec.supersedes_job_id is not None
+                or (spec.agent_id is None and spec.routing is None)
+            ):
+                raise JobSubmissionValidationError(
+                    "Graph tasks require new explicit orders in this project."
+                )
+            parent = node.get("parent")
+            if parent is not None and (
+                not isinstance(parent, str) or not _GRAPH_KEY.fullmatch(parent)
+            ):
+                raise JobSubmissionValidationError("Graph parent key is invalid.")
+            specs[alias] = spec
+            parents[alias] = parent
+        if any(parent is not None and parent not in specs for parent in parents.values()):
+            raise JobSubmissionValidationError("A graph parent must name a task in this graph.")
+        try:
+            tuple(
+                TopologicalSorter(
+                    {name: spec.intent.depends_on for name, spec in specs.items()}
+                ).static_order()
+            )
+            tuple(
+                TopologicalSorter(
+                    {name: (parent,) if parent else () for name, parent in parents.items()}
+                ).static_order()
+            )
+        except CycleError as error:
+            raise JobSubmissionValidationError("Task graph contains a cycle.") from error
+        ids = {name: self._id_factory() for name in specs}
+        pending = frozenset(ids.values())
+        graph = {"id": f"graph-{uuid4().hex}", "project_id": project_id, "tasks": ids}
+        head = await self._read_repo_head(Path(project.root))
+        prepared = []
+        for name, spec in specs.items():
+            edges = tuple(ids.get(reference, reference) for reference in spec.intent.depends_on)
+            if len(set(edges)) != len(edges) or ids[name] in edges:
+                raise JobSubmissionValidationError(
+                    "Task graph has repeated or self dependent tasks."
+                )
+            job = await self._prepare(
+                replace(spec, intent=replace(spec.intent, depends_on=edges)),
+                identity=ids[name],
+                pending_ids=pending,
+                observed_head=head,
+            )
+            snapshot = {**job.request_snapshot, "graph_id": graph["id"]}
+            if parent := parents[name]:
+                snapshot["parent_job_id"] = ids[parent]
+            prepared.append(replace(job, request_snapshot=snapshot))
+        with self._jobs._write_connection() as connection:
+            existing = self._replay(connection, project_id, "graph", receipt)
+            if existing is not None:
+                return existing
+            for job in prepared:
+                try:
+                    self._teams.authorize(connection, job, require_ready=False)
+                except (TeamConfigError, TeamStoreError, ValueError) as error:
+                    raise JobSubmissionConflictError(
+                        "Project or agent authority changed before graph creation."
+                    ) from error
+                self._jobs._insert(connection, job, self._jobs._validate_job(job))
+            self._record_receipt(connection, project_id, "graph", receipt, graph)
+        return graph
+
+    def read_graph(self, project_id: str, graph_id: str) -> dict:
+        self._load_project(project_id)
+        with self._jobs._connection() as connection:
+            row = connection.execute(
+                "SELECT task_ids FROM submission_receipts "
+                "WHERE project_id=? AND operation='graph' AND id=?",
+                (project_id, graph_id),
+            ).fetchone()
+        if row is None:
+            raise JobSubmissionNotFoundError("Task graph does not exist.")
+        return json.loads(row["task_ids"])
 
     def commit_prepared(self, job: JobCreate, actor: str) -> JobRecord:
         """Recover one confirmed phone action without allocating a new task."""
