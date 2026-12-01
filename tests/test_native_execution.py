@@ -268,10 +268,14 @@ async def test_completion_with_uncertain_process_cleanup_stays_quarantined(
 
 
 @pytest.mark.anyio
-async def test_revocation_during_authentication_prevents_any_launch(tmp_path, fake_codex):
+@pytest.mark.parametrize("cancel_waiter_first", (False, True), ids=("normal", "waiter-cancelled"))
+async def test_revocation_during_authentication_prevents_any_launch(
+    tmp_path, fake_codex, cancel_waiter_first
+):
     async with native_app(tmp_path, fake_codex) as (api, client, home, _):
         service = api.state.native_execution_service
         original_factory = service._factory
+        ran_after_cancel = []
 
         def factory(attempt):
             provider = original_factory(attempt)
@@ -285,6 +289,22 @@ async def test_revocation_during_authentication_prevents_any_launch(tmp_path, fa
                 return result
 
             provider._authenticated = revoke
+            if cancel_waiter_first:
+                release = asyncio.Event()
+                original_run, original_stop = provider._run_turn, provider._stop
+
+                async def run_after_cancel(state, turn, command, prompt):
+                    await release.wait()
+                    ran_after_cancel.append(turn.cancel_requested)
+                    await original_run(state, turn, command, prompt)
+                    assert turn.process is None
+
+                async def stop(turn):
+                    release.set()
+                    await original_stop(turn)
+
+                provider._run_turn = run_after_cancel
+                provider._stop = stop
             return provider
 
         service._factory = factory
@@ -293,3 +313,5 @@ async def test_revocation_during_authentication_prevents_any_launch(tmp_path, fa
         attempt = await settled(api, job_id)
         assert attempt.outcome == "cancelled"
         assert calls(home) == []
+        if cancel_waiter_first:
+            assert ran_after_cancel == [True]
