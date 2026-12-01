@@ -17,7 +17,7 @@ from local_agent_workbench.codex_accounts import CodexAccountPool, codex_account
 from local_agent_workbench.codex_adapter import CodexAdapter
 from local_agent_workbench.engine import JobState
 from local_agent_workbench.native_execution import NativeExecutionService
-from local_agent_workbench.native_store import NativeConflictError
+from local_agent_workbench.native_store import ACCOUNT_COOLDOWN_MS, NativeConflictError
 from local_agent_workbench.worktree import worktree_identity
 
 
@@ -221,6 +221,40 @@ async def test_durable_crash_window_blocks_replay_and_holds_global_lane(tmp_path
         ).status_code == 409
         assert calls(home) == []
         assert store.get(job_id).owner == "dead-owner"
+
+
+@pytest.mark.anyio
+async def test_observed_rate_limit_holds_the_same_account_after_restart(tmp_path, fake_codex):
+    async with native_app(tmp_path, fake_codex) as (api, client, home, _):
+        job_id, body = await prepare(client, "rate-limit")
+        assert (await client.post(f"/api/jobs/{job_id}/execution", json=body)).status_code == 202
+        attempt = await settled(api, job_id)
+        assert attempt.outcome == "failed" and not attempt.held
+        env = {"AGENT_WORKBENCH_HOME": str(api.state.runtime.root)}
+        reopened = create_app(
+            env, native_adapter_factory=api.state.native_execution_service._factory
+        )
+        async with (
+            reopened.router.lifespan_context(reopened),
+            WorkbenchClient(
+                transport=httpx.ASGITransport(app=reopened), base_url="http://localhost"
+            ) as peer,
+        ):
+            health = "/api/projects/sample-project/runtime-health"
+            [observed] = (await peer.get(health)).json()["providers"]
+            assert observed["state"] == "rate_limited" and observed["retry_after"]
+            assert observed["quota_remaining"] is None and observed["reset_at"] is None
+            second, scope = await prepare(peer)
+            start = f"/api/jobs/{second}/execution"
+            assert (await peer.post(start, json=scope)).status_code == 409
+            assert len(calls(home)) == 1
+            store = reopened.state.native_attempt_repository
+            later = store.clock() + ACCOUNT_COOLDOWN_MS
+            store.clock = lambda: later
+            assert (await peer.get(health)).json()["providers"][0]["state"] == "unknown"
+            assert (await peer.post(start, json=scope)).status_code == 202
+            assert (await settled(reopened, second)).account_slot == attempt.account_slot
+            assert len(calls(home)) == 2
 
 
 @pytest.mark.anyio

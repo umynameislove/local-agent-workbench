@@ -75,6 +75,9 @@ def fake_codex(tmp_path: Path) -> Path:
             if prompt == "fail":
                 print("private provider failure detail", file=sys.stderr, flush=True)
                 raise SystemExit(9)
+            if prompt == "rate-limit":
+                print(json.dumps({{"type": "error", "status": 429}}), flush=True)
+                raise SystemExit(9)
             if prompt == "provider-fail":
                 provider_error = {{"type": "error", "message": "private native detail"}}
                 print(json.dumps(provider_error), flush=True)
