@@ -209,6 +209,10 @@ async def test_durable_crash_window_blocks_replay_and_holds_global_lane(tmp_path
         )
         assert created and attempt.held
         response = await client.post(f"/api/jobs/{job_id}/execution", json=body)
+        assert response.status_code == 202 and not response.json()["requires_reconciliation"]
+        store.clock = lambda: attempt.lease_until_ms
+        store.recover()
+        response = await client.post(f"/api/jobs/{job_id}/execution", json=body)
         assert response.status_code == 202 and response.json()["requires_reconciliation"]
         assert calls(home) == []
         other_id, other_body = await prepare(client)

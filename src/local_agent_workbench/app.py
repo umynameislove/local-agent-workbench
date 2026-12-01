@@ -170,7 +170,8 @@ def create_app(
             database, system, frozenset(project.id for project in app.state.projects)
         )
         app.state.team_repository.seed()
-        observations = RuntimeObservations()
+        app.state.native_attempt_repository = NativeAttemptRepository(database)
+        observations = RuntimeObservations(app.state.native_attempt_repository.cooldown)
         app.state.job_submission_service = JobSubmissionService(
             app.state.project_repository,
             app.state.job_repository,
@@ -224,7 +225,6 @@ def create_app(
             app.state.atomic_transition_service,
             runtime.worktrees,
         )
-        app.state.native_attempt_repository = NativeAttemptRepository(database)
         app.state.native_execution_service = NativeExecutionService(
             app.state.job_repository,
             app.state.project_repository,

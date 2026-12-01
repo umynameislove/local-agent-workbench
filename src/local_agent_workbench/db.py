@@ -1325,6 +1325,47 @@ MIGRATIONS += (
     ),
 )
 
+MIGRATIONS += (
+    Migration(
+        version=19,
+        name="execution_leases_and_dispatch_receipts",
+        statements=(
+            "ALTER TABLE execution_queue ADD COLUMN owner TEXT",
+            "ALTER TABLE execution_queue ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE execution_queue ADD COLUMN lease_until_ms INTEGER",
+            "ALTER TABLE execution_queue ADD COLUMN account_slot TEXT NOT NULL DEFAULT 'local'",
+            "ALTER TABLE execution_queue ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''",
+            """UPDATE execution_queue SET
+                account_slot=coalesce((SELECT json_extract(j.request_snapshot,
+                    '$.agent_binding.connection.account_slot') FROM jobs j
+                    WHERE j.id=execution_queue.job_id),'local'),
+                worktree_path=coalesce((SELECT j.worktree_path FROM jobs j
+                    WHERE j.id=execution_queue.job_id),'')""",
+            "ALTER TABLE native_attempts ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE native_attempts ADD COLUMN lease_until_ms INTEGER",
+            "ALTER TABLE native_attempts ADD COLUMN acknowledged_at_ms INTEGER",
+            "DROP INDEX one_native_writer",
+            "CREATE UNIQUE INDEX one_native_account ON native_attempts(runtime,account_slot) "
+            "WHERE held=1 AND runtime IN ('codex','claude')",
+            "CREATE UNIQUE INDEX one_native_worktree ON native_attempts(worktree_path) "
+            "WHERE held=1 AND worktree_path != '' AND runtime IN ('codex','claude')",
+            """CREATE TRIGGER native_lease_identity BEFORE UPDATE ON native_attempts
+                WHEN NEW.generation != OLD.generation
+                OR (OLD.phase='reconcile' AND NEW.phase!='reconcile')
+                OR (OLD.acknowledged_at_ms IS NOT NULL
+                    AND NEW.acknowledged_at_ms IS NOT OLD.acknowledged_at_ms)
+                BEGIN SELECT RAISE(ABORT,'Native dispatch identity is immutable.'); END""",
+            """CREATE TABLE account_cooldowns (
+                runtime TEXT NOT NULL CHECK(runtime IN ('codex','claude')),
+                account_slot TEXT NOT NULL,
+                observed_at_ms INTEGER NOT NULL,
+                retry_after_ms INTEGER NOT NULL CHECK(retry_after_ms >= observed_at_ms),
+                PRIMARY KEY(runtime,account_slot)
+            )""",
+        ),
+    ),
+)
+
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version
 
 

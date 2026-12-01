@@ -185,7 +185,11 @@ async def test_disable_revokes_owned_execution_without_rewriting_history(tmp_pat
         after = (await client.get("/api/projects/sample-project/activity")).json()
         assert after["attempts"][0]["profile_id"] == before["attempts"][0]["profile_id"]
         assert after["attempts"][0]["cancel_requested"]
-        assert after["attempts"][0]["requires_reconciliation"]
+        assert not after["attempts"][0]["requires_reconciliation"]
+        store = api.state.native_attempt_repository
+        store.clock = lambda: attempt.lease_until_ms
+        after_expiry = (await client.get("/api/projects/sample-project/activity")).json()
+        assert after_expiry["attempts"][0]["requires_reconciliation"]
         assert (await client.get("/api/projects/beta/activity")).json()["attempts"] == []
 
 
