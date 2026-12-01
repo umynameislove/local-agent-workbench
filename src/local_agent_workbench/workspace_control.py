@@ -11,6 +11,7 @@ from textwrap import shorten
 from .db import ProjectRepository
 from .logging_setup import redact_text
 from .native_execution import NativeExecutionService
+from .native_store import READY_TICKET
 from .team_config import TeamConfigError
 from .team_store import TeamConflictError, TeamNotFoundError, TeamStoreError
 
@@ -143,14 +144,18 @@ class WorkspaceControl:
             total = connection.execute(
                 """SELECT (SELECT count(*) FROM native_attempts a JOIN jobs j ON j.id=a.job_id
                     WHERE j.project_id=?) +
-                    (SELECT count(*) FROM local_queue q JOIN jobs j ON j.id=q.job_id
+                    (SELECT count(*) FROM execution_queue q JOIN jobs j ON j.id=q.job_id
                     WHERE j.project_id=? AND q.status != 'claimed')""",
                 (project_id, project_id),
             ).fetchone()[0]
             attempts = connection.execute(
-                """WITH runs AS (
+                f"""WITH tickets AS (
+                    SELECT q.*, CASE WHEN q.status='waiting' THEN {READY_TICKET} END AS ready
+                    FROM execution_queue q WHERE q.status!='claimed'
+                ), runs AS (
                     SELECT a.id, a.job_id, a.authorization, a.phase, a.cancel_requested,
-                        a.outcome, a.created_at, j.request, a.held AS active, NULL AS queue_position
+                        a.outcome, a.created_at, j.request, a.held AS active,
+                        NULL AS queue_position, NULL AS wait_reason
                     FROM native_attempts a JOIN jobs j ON j.id=a.job_id WHERE j.project_id=?
                     UNION ALL
                     SELECT q.attempt_id, q.job_id,
@@ -159,10 +164,13 @@ class WorkspaceControl:
                         q.status='cancelled',
                         CASE WHEN q.status='waiting' THEN NULL ELSE q.status END,
                         q.enqueued_at, j.request, q.status='waiting',
-                        CASE WHEN q.status='waiting' THEN (SELECT count(*) FROM local_queue ahead
-                            WHERE ahead.status='waiting' AND ahead.ticket <= q.ticket) END
-                    FROM local_queue q JOIN jobs j ON j.id=q.job_id
-                    WHERE j.project_id=? AND q.status != 'claimed'
+                        CASE WHEN q.ready THEN (SELECT count(*) FROM tickets ahead
+                            WHERE ahead.ready AND ahead.ticket <= q.ticket
+                            AND (ahead.runtime='local')=(q.runtime='local'))
+                        END,
+                        CASE WHEN q.ready=0 THEN 'dependencies' END
+                    FROM tickets q JOIN jobs j ON j.id=q.job_id
+                    WHERE j.project_id=?
                 )
                 SELECT *, COALESCE((SELECT MAX(e.created_at) FROM events e
                     WHERE e.job_id=runs.job_id),
@@ -197,11 +205,11 @@ class WorkspaceControl:
                     "outcome": row["outcome"],
                     "created_at": row["created_at"],
                     "last_event_at": row["last_event_at"],
-                    **(
-                        {"queue_position": row["queue_position"]}
-                        if row["queue_position"] is not None
-                        else {}
-                    ),
+                    **{
+                        key: row[key]
+                        for key in ("queue_position", "wait_reason")
+                        if row[key] is not None
+                    },
                 }
             )
         return {

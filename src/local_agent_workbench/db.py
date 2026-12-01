@@ -1311,6 +1311,20 @@ MIGRATIONS += (
     ),
 )
 
+MIGRATIONS += (
+    Migration(
+        version=18,
+        name="project_execution_queue",
+        statements=(
+            "ALTER TABLE local_queue RENAME TO execution_queue",
+            "ALTER TABLE execution_queue ADD COLUMN runtime TEXT NOT NULL DEFAULT 'local' "
+            "CHECK(runtime IN ('codex','claude','local'))",
+            "ALTER TABLE execution_queue ADD COLUMN worktree_identity TEXT NOT NULL DEFAULT '{}' "
+            "CHECK(json_valid(worktree_identity))",
+        ),
+    ),
+)
+
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version
 
 

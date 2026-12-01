@@ -72,7 +72,7 @@ class NativeExecutionService:
         self._owner = uuid4().hex
         self._tasks: dict[str, asyncio.Task] = {}
         self.observations = observations or RuntimeObservations()
-        self._local_pump: asyncio.Task | None = None
+        self._queue_pump: asyncio.Task | None = None
         self._closing = False
 
     @staticmethod
@@ -101,11 +101,7 @@ class NativeExecutionService:
             "job_id": job.id,
             "enabled": self.system.native_execution_enabled,
             "authorization_hash": self.authorization_hash(job),
-            "attempt": self.attempts.queued(job.id)
-            if attempt is None and job.runtime is JobRuntime.LOCAL
-            else None
-            if attempt is None
-            else attempt.public(),
+            "attempt": self.attempts.queued(job.id) if attempt is None else attempt.public(),
             "needs_worktree": self.needs_worktree(binding),
             "supervised_here": job.id in self._tasks and not self._tasks[job.id].done(),
             "requires_reconciliation": bool(
@@ -123,7 +119,12 @@ class NativeExecutionService:
 
     async def start(self, job_id: str, payload: object) -> dict[str, object]:
         job = self._job(job_id)
-        if not isinstance(payload, Mapping) or set(payload) != {"authorization_hash"}:
+        if (
+            not isinstance(payload, Mapping)
+            or "authorization_hash" not in payload
+            or payload.keys() - {"authorization_hash", "queue"}
+            or type(payload.get("queue", False)) is not bool
+        ):
             raise TeamConfigError("Native start requires the current authorization hash.")
         if payload["authorization_hash"] != self.authorization_hash(job):
             raise NativeConflictError("Native authorization changed. Reload before starting.")
@@ -131,9 +132,14 @@ class NativeExecutionService:
             return self.read(job_id)
         if not self.system.native_execution_enabled:
             raise NativeConflictError("Native execution is disabled in local configuration.")
+        queued = (
+            payload.get("queue", False)
+            or job.runtime is JobRuntime.LOCAL
+            or "graph_id" in job.request_snapshot
+        )
         with self.attempts._connection() as connection:
             try:
-                binding = self.teams.authorize(connection, job)
+                binding = self.teams.authorize(connection, job, require_ready=not queued)
             except TeamConfigError as error:
                 raise NativeConflictError(
                     "The assigned project agent no longer has execution authority."
@@ -142,17 +148,22 @@ class NativeExecutionService:
         order = job.request_snapshot.get("work_order")
         if job.runtime is JobRuntime.CODEX and order is not None and not order["write_paths"]:
             raise NativeConflictError("A Codex work order requires an approved write scope.")
-        if job.runtime is JobRuntime.LOCAL:
-            self.attempts.enqueue_local(job, self.teams)
-            self.recover_queue()
-            return self.read(job.id)
         identity = {}
         if self.needs_worktree(binding):
             path = await self.worktrees.verify_bound(job)
             identity = worktree_identity(path)
             if identity is None:
                 raise NativeConflictError("Native execution requires an isolated linked worktree.")
-        attempt, admitted = self.attempts.claim(job, self.teams, self._owner, identity)
+        if queued:
+            self.attempts.enqueue(job, self.teams, identity)
+            self.recover_queue()
+            return self.read(job.id)
+        try:
+            attempt, admitted = self.attempts.claim(job, self.teams, self._owner, identity)
+        except NativeConflictError:
+            if self.attempts.queued(job.id) is not None:
+                return self.read(job.id)
+            raise
         if admitted:
             self._launch(attempt, job)
         return self.read(job_id)
@@ -177,19 +188,19 @@ class NativeExecutionService:
         if (
             not self._closing
             and self.system.native_execution_enabled
-            and (self._local_pump is None or self._local_pump.done())
-            and self.attempts.has_local_waiting()
+            and (self._queue_pump is None or self._queue_pump.done())
+            and self.attempts.has_waiting()
         ):
-            self._local_pump = asyncio.create_task(self._dispatch_local())
+            self._queue_pump = asyncio.create_task(self._dispatch_queue())
 
-    async def _dispatch_local(self) -> None:
-        while not self._closing and self.attempts.has_local_waiting():
-            claim = self.attempts.claim_local(self.teams, self._owner)
+    async def _dispatch_queue(self) -> None:
+        while not self._closing and self.attempts.has_waiting():
+            claim = self.attempts.claim_next(self.teams, self._owner)
             if claim is None:
                 await asyncio.sleep(0.2)
                 continue
             attempt, job = claim
-            await asyncio.shield(self._launch(attempt, job))
+            self._launch(attempt, job)
 
     def _build_adapter(self, binding: dict):
         source, model, profile = binding["connection"], binding["model"], binding["profile"]
@@ -492,9 +503,9 @@ class NativeExecutionService:
 
     async def close(self) -> None:
         self._closing = True
-        if self._local_pump is not None:
-            self._local_pump.cancel()
-            await asyncio.gather(self._local_pump, return_exceptions=True)
+        if self._queue_pump is not None:
+            self._queue_pump.cancel()
+            await asyncio.gather(self._queue_pump, return_exceptions=True)
         tasks = tuple(self._tasks.values())
         for task in tasks:
             if not task.done():

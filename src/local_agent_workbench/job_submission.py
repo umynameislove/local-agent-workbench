@@ -476,7 +476,7 @@ class JobSubmissionService:
                 ),
             )
             connection.execute(
-                "UPDATE local_queue SET status='cancelled' WHERE job_id=? AND status='waiting'",
+                "UPDATE execution_queue SET status='cancelled' WHERE job_id=? AND status='waiting'",
                 (prior.id,),
             )
         event = EventCreate(
