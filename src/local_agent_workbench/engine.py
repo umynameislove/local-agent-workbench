@@ -18,6 +18,8 @@ from types import MappingProxyType
 from typing import Any, Protocol
 
 from .phone_policy import PhonePolicy
+from .resource_registry import RegistryProject
+from .scoped_files import relative_path
 from .team_config import AgentSystem, TeamConfigError
 
 APP_VERSION = "0.1.0"
@@ -1186,6 +1188,11 @@ class WorkbenchConfig:
     agent_system: AgentSystem = AgentSystem()
     verification_commands: Mapping[str, tuple[str, ...]] = dataclass_field(default_factory=dict)
     phone_control: PhonePolicy = PhonePolicy()
+    document_roots: Mapping[str, tuple[str, ...]] = dataclass_field(default_factory=dict)
+    reader_providers: Mapping[str, Mapping[str, tuple[str, ...]]] = dataclass_field(
+        default_factory=dict
+    )
+    resource_registry: Mapping[str, RegistryProject] = dataclass_field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> WorkbenchConfig:
@@ -1195,10 +1202,12 @@ class WorkbenchConfig:
             raise ConfigurationError("Config version must be an integer.")
         if value.get("version") not in {1, 2}:
             raise ConfigurationError("Unsupported config version.")
+        local_features = {"document_roots", "reader_providers", "resource_registry"}
         if value["version"] == 1 and {
             "agent_system",
             "verification_commands",
             "phone_control",
+            *local_features,
         } & set(value):
             raise ConfigurationError("Agent settings require config version two.")
         if value["version"] == 2 and set(value) - {
@@ -1210,6 +1219,7 @@ class WorkbenchConfig:
             "agent_system",
             "verification_commands",
             "phone_control",
+            *local_features,
         }:
             raise ConfigurationError("Config contains unsupported fields.")
         project_values = value.get("projects", [])
@@ -1261,6 +1271,44 @@ class WorkbenchConfig:
             raise ConfigurationError(
                 "Verification commands must name configured projects and argv."
             )
+        roots = value.get("document_roots", {})
+        registry = value.get("resource_registry", {})
+        upstreams = value.get("reader_providers", {})
+        connections = {item.id for item in agent_system.connections if item.kind == "openrouter"}
+        try:
+            if (
+                not isinstance(roots, Mapping)
+                or set(roots) - set(by_id)
+                or any(not isinstance(paths, list) or len(paths) > 64 for paths in roots.values())
+                or any(
+                    len({relative_path(path) for path in paths}) != len(paths)
+                    for paths in roots.values()
+                )
+                or not isinstance(registry, Mapping)
+                or set(registry) - set(by_id)
+                or not isinstance(upstreams, Mapping)
+                or set(upstreams) - set(by_id)
+                or any(
+                    not isinstance(project_sources, Mapping)
+                    or set(project_sources) - connections
+                    or any(
+                        not isinstance(items, list)
+                        or len(items) > 32
+                        or any(
+                            not isinstance(item, str) or not 1 <= len(item) <= 129 for item in items
+                        )
+                        or len(set(items)) != len(items)
+                        for items in project_sources.values()
+                    )
+                    for project_sources in upstreams.values()
+                )
+            ):
+                raise ValueError
+            projects_registry = {key: RegistryProject.parse(item) for key, item in registry.items()}
+        except (ValueError, TypeError):
+            raise ConfigurationError(
+                "Local document, Reader or registry settings are invalid."
+            ) from None
         return cls(
             version=value["version"],
             projects=projects,
@@ -1272,6 +1320,16 @@ class WorkbenchConfig:
                 {key: tuple(argv) for key, argv in commands.items()}
             ),
             phone_control=phone,
+            document_roots=MappingProxyType({key: tuple(paths) for key, paths in roots.items()}),
+            reader_providers=MappingProxyType(
+                {
+                    project_id: MappingProxyType(
+                        {connection: tuple(items) for connection, items in project_sources.items()}
+                    )
+                    for project_id, project_sources in upstreams.items()
+                }
+            ),
+            resource_registry=MappingProxyType(projects_registry),
         )
 
     @classmethod
