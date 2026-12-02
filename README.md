@@ -81,6 +81,8 @@ In version two, `agent_system` contains `connections`, `models`, `agents`, `team
 
 The supervisor supports Codex and Claude Code CLI sessions and a single Ollama inference lane. See [runtime setup and routing](docs/runtime.md) for provider prerequisites, approved alternatives and the local model configuration.
 
+Version two configuration also supports a local project registry for skills and plugin components, and versioned documents for Reader and reviewer preparation. See [project resource registry](docs/resources.md) and [local documents and Reader validation](docs/documents.md).
+
 `GET /api/jobs/{id}/execution` returns the authorization hash, worktree requirement and attempt state. `POST` to the same route authorizes a start. The Workspace sends `queue: true` with the hash. Local and graph tasks use the durable queue. Earlier CLI callers can request immediate admission by supplying only the hash. The queue restores prior start requests and considers eligible tasks in ticket order. See [task graphs and recovery](docs/runtime.md#task-graphs-and-recovery).
 
 Admission pins authority, provider, session scope and any worktree before dispatch. The durable ledger records reservation, dispatch permission, observed acknowledgement and settlement. Successful write turns enter verification. Read only inference can complete directly. Cancellation takes the current `attempt_id` at `POST /api/jobs/{id}/execution/cancel`. An in flight attempt whose outcome is uncertain keeps its resources for reconciliation.

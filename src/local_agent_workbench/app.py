@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -48,6 +49,7 @@ from .db import (
     VerificationRepository,
 )
 from .diff_service import DiffServiceError
+from .documents import DocumentError, DocumentLibrary
 from .engine import (
     APP_VERSION,
     RUNTIME_ENV,
@@ -72,6 +74,7 @@ from .logging_setup import REDACTED, configure_logging, redact_text
 from .model_library import LibraryConflictError, ModelLibrary
 from .native_execution import NativeExecutionService
 from .native_store import NativeAttemptRepository, NativeConflictError, NativeStoreError
+from .openrouter import fetch_model
 from .phone_control import PhoneControl
 from .phone_notifications import PhoneNotifications
 from .phone_policy import PhonePolicy
@@ -92,6 +95,7 @@ from .promotion import (
     PromotionService,
     PromotionUnavailableError,
 )
+from .reader_routes import ReaderPreviews, reader_routes
 from .retention import (
     RetentionConflictError,
     RetentionInputError,
@@ -138,6 +142,8 @@ def create_app(
     job_id_factory: Callable[[], str] | None = None,
     native_adapter_factory: Callable | None = None,
     verification_isolation: Callable = isolated_test_command,
+    reader_catalog_fetch: Callable = fetch_model,
+    resource_advisor: Callable | None = None,
 ) -> FastAPI:
     runtime: RuntimeHome = resolve_runtime_home(env, cwd=cwd, user_home=user_home)
     runtime_home_configured = bool(
@@ -165,6 +171,7 @@ def create_app(
             app.state.project_repository.register(project) for project in configured_projects
         )
         app.state.job_repository = JobRepository(database)
+        app.state.reader_previews = ReaderPreviews()
         system = configuration.agent_system if configuration else AgentSystem()
         app.state.team_repository = TeamRepository(
             database, system, frozenset(project.id for project in app.state.projects)
@@ -1028,6 +1035,7 @@ def create_app(
         except RetentionUnavailableError as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
 
+    api.include_router(reader_routes(_project, reader_catalog_fetch, resource_advisor))
     return api
 
 
@@ -1145,6 +1153,9 @@ def main(argv: list[str] | None = None) -> None:
     commands = parser.add_subparsers(dest="command")
     backup = commands.add_parser("backup", help="Create a verified SQLite backup.")
     backup.add_argument("destination", type=Path, help="A new file outside source repositories.")
+    document = commands.add_parser("document", help="Index an approved local text file or PDF.")
+    document.add_argument("project_id")
+    document.add_argument("path", help="Path relative to the configured project root.")
     arguments = parser.parse_args(argv)
     if arguments.command == "backup":
         try:
@@ -1153,6 +1164,35 @@ def main(argv: list[str] | None = None) -> None:
         except (BackupServiceError, OSError, ValueError):
             parser.exit(1, "Backup failed. Check storage, destination and database integrity.\n")
         print("Database backup created and verified.")
+        return
+    if arguments.command == "document":
+        try:
+            runtime = resolve_runtime_home()
+            config = load_optional_config(runtime.config)
+            if config is None:
+                raise DocumentError("Document indexing requires a configured project.")
+            projects = asyncio.run(load_configured_projects(runtime.config, config=config))
+            project = next((item for item in projects if item.id == arguments.project_id), None)
+            if project is None:
+                raise DocumentError("Document indexing requires a configured project.")
+            runtime.bootstrap()
+            index = DocumentLibrary(
+                runtime, project, config.document_roots.get(project.id, ())
+            ).index(arguments.path)
+        except DocumentError as error:
+            parser.exit(1, f"{error}\n")
+        except (ConfigurationError, OSError):
+            parser.exit(1, "Document indexing failed. Check local project and runtime settings.\n")
+        print(
+            json.dumps(
+                {
+                    "status": "indexed" if index.chunks else "no_text",
+                    "version": index.version,
+                    "chunks": len(index.chunks),
+                    "pages_without_text": index.pages_without_text,
+                }
+            )
+        )
         return
 
     import uvicorn
