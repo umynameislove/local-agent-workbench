@@ -266,24 +266,37 @@ class JobSubmissionService:
                     submission = replace(
                         submission, intent=replace(submission.intent, write_paths=())
                     )
-                try:
-                    binding, route = choose_route(
-                        self._teams,
-                        project,
-                        selection=selection,
-                        intent=submission.intent,
-                        agent_id=submission.agent_id,
-                        desired=submission.runtime,
-                        model=submission.model,
-                        affinity=affinity,
-                        observations=self._observations,
-                    )
-                except RouteConflict:
-                    if submission.intent is not None or submission.agent_id is None:
-                        raise
-                    # Older clients can keep a record even when its profile cannot execute.
-                    binding = self._teams.snapshot(project.id, submission.agent_id)
-                selected = JobRuntime(binding["connection"]["kind"])
+                explicit = (
+                    self._teams.snapshot(project.id, submission.agent_id)
+                    if submission.agent_id and submission.routing is None and source != "telegram"
+                    else None
+                )
+                if explicit and explicit["connection"]["kind"] == "openrouter":
+                    if explicit["profile"]["role"] not in {"reader", "reviewer", "advice"}:
+                        raise TeamConfigError(
+                            "This API assignment does not have a preparation role."
+                        )
+                    binding = explicit
+                    selected = JobRuntime.AUTO
+                else:
+                    try:
+                        binding, route = choose_route(
+                            self._teams,
+                            project,
+                            selection=selection,
+                            intent=submission.intent,
+                            agent_id=submission.agent_id,
+                            desired=submission.runtime,
+                            model=submission.model,
+                            affinity=affinity,
+                            observations=self._observations,
+                        )
+                    except RouteConflict:
+                        if submission.intent is not None or submission.agent_id is None:
+                            raise
+                        # Older clients can keep a record even when its profile cannot execute.
+                        binding = self._teams.snapshot(project.id, submission.agent_id)
+                    selected = JobRuntime(binding["connection"]["kind"])
                 selected_model = binding["model"]["model"]
                 if submission.runtime not in {JobRuntime.AUTO, selected} or (
                     submission.model is not None and submission.model != selected_model
