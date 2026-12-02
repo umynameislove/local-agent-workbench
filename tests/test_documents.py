@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -10,8 +12,17 @@ from threading import Barrier
 import pytest
 
 from local_agent_workbench import documents
+from local_agent_workbench.app import main
 from local_agent_workbench.documents import DocumentError, DocumentLibrary
-from local_agent_workbench.engine import PermissionMode, ProjectConfig, RuntimeHome, Sensitivity
+from local_agent_workbench.engine import (
+    RUNTIME_ENV,
+    ConfigurationError,
+    PermissionMode,
+    ProjectConfig,
+    RuntimeHome,
+    Sensitivity,
+    WorkbenchConfig,
+)
 
 
 @pytest.fixture
@@ -207,3 +218,23 @@ def test_pdf_unavailable_and_extraction_limits(library, tmp_path, monkeypatch):
     monkeypatch.setattr(documents, "_PDF_SECONDS", 0.05)
     with pytest.raises(DocumentError, match="timed out"):
         library.index("docs/probe.pdf")
+
+
+def test_cli_uses_runtime_approval_and_prints_only_metadata(library, monkeypatch, capsys):
+    root = Path(library.project.root)
+    subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+    (root / "docs/notes.txt").write_text("fixture text", encoding="utf-8")
+    config = {"version": 2, "projects": [{"id": "demo", "root": str(root)}]}
+    monkeypatch.setenv(RUNTIME_ENV, str(library.runtime.root))
+    library.runtime.config.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(SystemExit, match="1"):
+        main(["document", "demo", "docs/notes.txt"])
+    config["document_roots"] = {"demo": ["docs"]}
+    library.runtime.config.write_text(json.dumps(config), encoding="utf-8")
+    main(["document", "demo", "docs/notes.txt"])
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "indexed" and result["chunks"] == 1
+    assert "fixture text" not in json.dumps(result)
+    config["version"] = 1
+    with pytest.raises(ConfigurationError):
+        WorkbenchConfig.from_dict(config)
