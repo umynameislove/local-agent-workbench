@@ -1,5 +1,7 @@
 include config.example.json
 include docs/security.md
 include docs/runtime.md
+include docs/documents.md
+include docs/resources.md
 recursive-include scripts *.py
 recursive-include tests *.py *.cjs
